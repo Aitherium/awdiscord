@@ -32,6 +32,7 @@ from awdiscord import (
     containment,
     intake,
     mirror,
+    openaw_mirror,
     profile_avatar,
     quiet,
     turn_context,
@@ -57,12 +58,14 @@ from awdiscord.dispatch import (
     reply_visibility,
     split_message,
     with_footer,
+    with_private_option,
 )
 from awdiscord.guard import TokenRefusedError
 from awdiscord.plugins import MODAL_SUBMIT
 from awdiscord.ratelimit import RateLimiter
 from awdiscord.rest import Rest, RestError
 from awdiscord.served import SETUP_TEXT, ServedGuilds
+from awdiscord.trace_card import build_trace_embed
 from awdiscord.triage import (
     Candidate,
     Harness,
@@ -367,6 +370,217 @@ def _everyone_can_view(channel, guild) -> bool:
 IGNORE, CHAT, HOOK, CANDIDATE = "ignore", "chat", "hook", "candidate"
 
 
+_BOT_CHANNEL_NAME_RE = re.compile(
+    r"(?:^|[-_\s])(bot|bots|aither|ai|ask[-_]?aither|bot[-_]?commands?|ai[-_]?chat)(?:$|[-_\s])",
+    re.IGNORECASE,
+)
+_QUESTION_STARTER_RE = re.compile(
+    r"^(?:can\s+you|could\s+you|would\s+you|will\s+you|how\s+(?:do|does|did|can|to|is|are)|"
+    r"what(?:'s|\s+is|\s+are|\s+do|\s+does|\s+model)|why\s+|explain\b|tell\s+me\b|show\s+me\b|"
+    r"help\b|do\s+you\b|are\s+you\b|is\s+(?:it|this|that|there)\b|who\s+(?:are|is)\b|which\s+)",
+    re.IGNORECASE,
+)
+_SOCIAL_FILLER_RE = re.compile(
+    r"^(?:ok(?:ay)?|k|kk|thanks?|thx|ty|np|lol|lmao|haha+|nice|cool|awesome|great|bet|yep|yup|"
+    r"nope|nah|brb|gg|word|true|facts|same|real|rip|oof|wow|yo|sup|gn|gm|bye)[\s!.?]*$",
+    re.IGNORECASE,
+)
+_BOT_FOLLOWUP_WINDOW_S = 180.0
+_WORK_THREAD_RE = re.compile(
+    r"\b(?:background\s+task|investigat(?:e|ion)|research|pull\s+the\s+doc|read\s+anything|"
+    r"feasib(?:le|ility)|create\s+(?:a|another)\s+brick|deep\s+dive|audit|architect(?:ure)?|"
+    r"implement|build\s+(?:a|the)|refactor|debug|troubleshoot|benchmark|compare|review\s+pr|"
+    r"integration\s+point|websocket\s+integration)\b",
+    re.IGNORECASE,
+)
+
+
+def _needs_work_thread(msg: dict) -> bool:
+    """True when a server text-channel ask should open its own Discord thread to
+    keep progress, replies, and follow-ups cleanly inside a tracked thread."""
+    if not msg.get("guild_id") or msg.get("is_thread") or not msg.get("id"):
+        return False
+    if (os.getenv("AWDISCORD_THREAD_REPLIES") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    ):
+        return True
+    text = str(msg.get("content") or "").strip()
+    if not text:
+        return False
+    if _WORK_THREAD_RE.search(text):
+        return True
+    if len(text) >= 180 and ("http://" in text or "https://" in text or text.count(".") >= 2):
+        return True
+    return False
+
+
+def _is_own_thread(channel, client_user) -> bool:
+    """True when ``channel`` is a Discord thread owned (created) by this bot."""
+    if not _is_thread(channel) or client_user is None:
+        return False
+    owner_id = str(getattr(channel, "owner_id", "") or "")
+    me_id = str(getattr(client_user, "id", "") or "")
+    return bool(owner_id and me_id and owner_id == me_id)
+
+
+_DROP_THREAD_RE = re.compile(
+    r"\b(?:"
+    r"drop\s+(?:this|the)\s+thread"
+    r"|you\s+can\s+drop\s+(?:this|the)\s*(?:thread)?"
+    r"|leave\s+(?:this|the)\s+thread"
+    r"|mute\s+(?:this|the)\s+thread"
+    r"|stay\s+out\s+(?:of\s+(?:this|the)\s+thread)?"
+    r"|stop\s+(?:replying|responding|posting|talking)"
+    r"|stand\s+down"
+    r"|quiet\s+(?:down|now)"
+    r"|shut\s+up"
+    r"|back\s+off"
+    r")\b",
+    re.IGNORECASE,
+)
+
+_QUOTED_SPAN_RE = re.compile(r'"[^"\n]{1,400}"|“[^”\n]{1,400}”')
+_THIRD_PERSON_BOT_RE = re.compile(
+    r"\b(?:this|the|that|your|our)\s+(?:aither\s+)?bot\b",
+    re.IGNORECASE,
+)
+_CHANNEL_DEBOUNCE_S = float(os.getenv("AWDISCORD_CHANNEL_DEBOUNCE_S", "2.5") or "2.5")
+
+
+def is_drop_thread_request(text: str, *, mentioned: bool = False, in_thread: bool = False) -> bool:
+    """True when a human explicitly tells the bot to drop/leave/mute this thread."""
+    t = str(text or "").strip()
+    if not t or len(t) > 200:
+        return False
+    if not (mentioned or in_thread):
+        return False
+    return bool(_DROP_THREAD_RE.search(t))
+
+
+def _muted_threads_path() -> Path | None:
+    d = os.getenv("AWDISCORD_STATE_DIR", "").strip()
+    return (Path(d) / "muted_threads.json") if d else None
+
+
+def _load_muted_threads() -> set[str]:
+    p = _muted_threads_path()
+    if p is None or not p.exists():
+        return set()
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, list):
+            return {str(x) for x in data if x}
+    except Exception:
+        pass
+    return set()
+
+
+def _save_muted_threads(ids: set[str]) -> None:
+    p = _muted_threads_path()
+    if p is None:
+        return
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(sorted(ids)), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _work_thread_title(text: str) -> str:
+    clean = re.sub(r"https?://\S+", "", str(text or ""))
+    clean = re.sub(r"<[@#][!&]?\d+>", "", clean)
+    clean = re.sub(r"\s+", " ", clean).strip(" .,:;!?-")
+    if not clean:
+        return "Aither work thread"
+    if len(clean) > 64:
+        clean = clean[:61].rstrip() + "..."
+    return clean
+
+
+def _channel_looks_like_bot_channel(channel) -> bool:
+    name = str(getattr(channel, "name", "") or "")
+    if name and _BOT_CHANNEL_NAME_RE.search(name):
+        return True
+    parent = getattr(channel, "parent", None)
+    pname = str(getattr(parent, "name", "") or "")
+    return bool(pname and _BOT_CHANNEL_NAME_RE.search(pname))
+
+
+def should_engage_unmentioned(
+    message,
+    client_user,
+    *,
+    in_bot_channel: bool = False,
+    recent_bot_reply: bool = False,
+) -> bool:
+    """Decide whether a human message WITHOUT an explicit @mention should still
+    get an intelligent reply from the bot.
+
+    Bot channels (#bot, #aither, #bot-commands, or threads inside them):
+      - Engage when the message names the bot, asks a question / makes a clear
+        request, or follows up within 3 min of the bot's last reply — UNLESS
+        the human explicitly @mentioned a different user/bot or posted short
+        social filler ("lol", "thanks", "brb").
+    Non-bot channels:
+      - Stay quiet unless the human explicitly addresses the bot by name
+        ("aither, ..." / "hey aither ..." / "... aither?") with a real question
+        or request and did not @mention someone else.
+    """
+    text = str(getattr(message, "content", "") or "").strip()
+    if not text or text[0] in ("!", "/", ".", "$"):
+        return False
+    me_id = str(getattr(client_user, "id", "") or "")
+    cname = str(getattr(client_user, "name", "") or "").strip().lower()
+    bot_names = {cname} if cname and len(cname) >= 3 else {"aither"}
+    if cname == "aither":
+        bot_names.add("aither")
+    name_pat = re.compile(
+        r"\b(?:" + "|".join(re.escape(n) for n in sorted(bot_names)) + r")\b",
+        re.IGNORECASE,
+    )
+    # Strip quoted spans when checking whether a non-bot-channel message addresses us:
+    # quoting an earlier comment ("...this Aither bot fills them with?") is NOT a call to us.
+    unquoted = _QUOTED_SPAN_RE.sub(" ", text).strip()
+    names_bot = bool(name_pat.search(text if in_bot_channel else unquoted))
+    # Never hijack a message explicitly @mentioning another person/bot unless it also names us.
+    other_mentions = [
+        m for m in (getattr(message, "mentions", None) or [])
+        if str(getattr(m, "id", "") or "") != me_id
+    ]
+    if other_mentions and not names_bot:
+        return False
+    if _SOCIAL_FILLER_RE.match(text):
+        return False
+    words = text.split()
+    looks_like_question = ("?" in text) or bool(_QUESTION_STARTER_RE.match(text))
+    calls_bot_generic = bool(re.search(r"\b(?:hi|hey|yo|hello|ok|dear)?\s*bot\b", text, re.IGNORECASE))
+    if in_bot_channel:
+        # In a dedicated #bot channel or active work thread, humans are talking to the bot.
+        if names_bot or calls_bot_generic or looks_like_question or recent_bot_reply or len(words) >= 2:
+            return True
+        return False
+    # Outside a dedicated bot channel (e.g. #general): NEVER auto-reply without an explicit
+    # @mention unless explicitly opted in via AWDISCORD_UNMENTIONED_NON_BOT=1.
+    if (os.getenv("AWDISCORD_UNMENTIONED_NON_BOT") or "").strip().lower() not in (
+        "1", "true", "yes", "on",
+    ):
+        return False
+    if not names_bot:
+        return False
+    if _THIRD_PERSON_BOT_RE.search(unquoted):
+        return False
+    vocative = bool(re.match(
+        r"^(?:hey\s+|hi\s+|yo\s+|ok\s+)?(?:" + "|".join(re.escape(n) for n in sorted(bot_names)) + r")[\s,:-]+",
+        unquoted,
+        re.IGNORECASE,
+    )) or bool(re.search(
+        r"(?:" + "|".join(re.escape(n) for n in sorted(bot_names)) + r")\s*[?!]+$",
+        unquoted,
+        re.IGNORECASE,
+    ))
+    return vocative and len(words) >= 3
+
+
 def mentions_bot(message, client_user) -> bool:
     """True when a message addresses the bot: by its user, or by its OWN managed role.
 
@@ -387,11 +601,23 @@ def mentions_bot(message, client_user) -> bool:
     # its own reference, so this cannot loop.
     ref = getattr(getattr(message, "reference", None), "resolved", None)
     if ref is not None and ref is not message:
-        return _addressed_directly(ref, client_user)
+        return _addressed_directly(ref, client_user, guild=getattr(message, "guild", None))
     return False
 
 
-def _addressed_directly(message, client_user) -> bool:
+def _bot_managed_role_ids(guild, me: str) -> set[str]:
+    """Role IDs in ``guild`` whose ``tags.bot_id`` matches this bot."""
+    if guild is None or not me:
+        return set()
+    return {
+        str(getattr(role, "id", "") or "")
+        for role in (getattr(guild, "roles", None) or [])
+        if str(getattr(getattr(role, "tags", None), "bot_id", "") or "") == me
+        and getattr(role, "id", None) is not None
+    }
+
+
+def _addressed_directly(message, client_user, guild=None) -> bool:
     """The mention check for ONE message: the bot's user, or its own managed role."""
     if client_user in (getattr(message, "mentions", None) or []):
         return True
@@ -400,6 +626,17 @@ def _addressed_directly(message, client_user) -> bool:
         return False
     for role in getattr(message, "role_mentions", None) or []:
         if str(getattr(getattr(role, "tags", None), "bot_id", "") or "") == me:
+            return True
+    # Discord creates a managed role per bot with `mentionable: false`. When a
+    # regular member (without MENTION_EVERYONE) picks that @Bot role from the
+    # mention autocomplete, Discord delivers `<@&ROLE_ID>` in `content` while
+    # leaving `mention_roles: []` empty, so `message.role_mentions` is empty
+    # (2026-11-28: Entr0pyX's "@Aither what is zero-authy..." in Occupy SaaS
+    # #general was dropped). Match raw `<@&id>` against this bot's managed role.
+    content = getattr(message, "content", None) or ""
+    if "<@&" in content:
+        bot_roles = _bot_managed_role_ids(getattr(message, "guild", None) or guild, me)
+        if bot_roles and any(rid in bot_roles for rid in re.findall(r"<@&(\d+)>", content)):
             return True
     return False
 
@@ -545,7 +782,9 @@ class Bot:
                                      version=__version__, host=host,
                                      owner_agent=owner_agent, owners=owners,
                                      owner_tool_loop=owner_tool_loop,
-                                     served=served, brains=brains)
+                                     served=served, brains=brains,
+                                     solver=self.solver,
+                                     post_solve=self._post_solve)
         #: The one (guild, user) -> Brain predicate. Threaded into the plugin host
         #: so ``Ctx.agent`` cannot bypass it; a plugin on an unserved server gets
         #: None and degrades to its non-agent answer.
@@ -565,6 +804,10 @@ class Bot:
         # because message ids are never forgotten by Discord.
         self._reaction_seen: dict[tuple[str, str], float] = {}
         self._reaction_lock = threading.Lock()
+        self._global_command_names: set[str] = set()
+        self._guild_sync_lock = threading.Lock()
+        if host is not None and getattr(host, "on_plugins_changed", None) is None:
+            host.on_plugins_changed = self._schedule_guild_sync
         # Voice is opt-in (AWDISCORD_VOICE=1) and imported lazily: the core brick
         # stays dependency-free for every bot that only speaks text. Turning it on
         # needs the voice extra (PyNaCl + davey + the receive extension) and the
@@ -669,26 +912,156 @@ class Bot:
                    served=served, brains=brains, solver=solver)
 
     # -- setup -----------------------------------------------------------------
+    def _sync_commands(self, cmds: list, guild_id) -> None:
+        """PUT the command set only when it changed, and never crash boot on failure.
+
+        Every bulk PUT counts against Discord's 200/day application-command create
+        cap. A crash-looping bot (DNS not up yet at boot, a 429) re-PUT the same set
+        on every restart and exhausted the cap, after which every boot died on a
+        30034 and no new command (e.g. /swarm) could register. Unchanged sets are
+        skipped via a hash in the state dir; a failed PUT keeps the commands Discord
+        already has and lets the bot come up.
+        """
+        scope = f"guild-{guild_id}" if guild_id else "global"
+        blob = json.dumps(cmds, sort_keys=True, separators=(",", ":")).encode()
+        digest = __import__("hashlib").sha256(blob).hexdigest()
+        marker = None
+        try:
+            sdir = Path(_env("AWDISCORD_STATE_DIR", default=str(Path.home() / ".awdiscord")))
+            marker = sdir / f"commands-{self.app_id}-{scope}.sha256"
+            if marker.read_text().strip() == digest:
+                # Verify Discord still holds the expected set before skipping PUT:
+                # another process sharing the bot token without plugins can overwrite
+                # global commands while our local digest stays unchanged. GET does not
+                # count against Discord's 200/day command-create cap.
+                drifted = False
+                getter = getattr(self.rest, "get_commands", None)
+                if callable(getter):
+                    try:
+                        remote = getter(self.app_id, guild_id=guild_id)
+                        if isinstance(remote, list):
+                            wanted_names = {c.get("name") for c in cmds if isinstance(c, dict)}
+                            remote_names = {c.get("name") for c in remote if isinstance(c, dict)}
+                            if len(remote) != len(cmds) or remote_names != wanted_names:
+                                drifted = True
+                                _log(event="commands_drift_detected", scope=scope,
+                                     local=len(cmds), remote=len(remote))
+                    except (RestError, OSError):
+                        pass
+                if not drifted:
+                    _log(event="commands_unchanged", scope=scope, count=len(cmds))
+                    return
+        except OSError:
+            pass
+        try:
+            if guild_id:
+                self.rest.put_commands(self.app_id, cmds, guild_id=guild_id)
+            else:
+                self.rest.put_commands(self.app_id, cmds)
+        except (RestError, OSError) as exc:
+            _log(event="commands_sync_failed", scope=scope, count=len(cmds),
+                 problem=type(exc).__name__, status=getattr(exc, "status", None),
+                 detail=str(exc)[:200])
+            return
+        if marker is not None:
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text(digest)
+            except OSError:
+                pass
+        _log(event="commands_synced", scope=scope, count=len(cmds))
+
+    def _per_guild_sync_enabled(self) -> bool:
+        return _env("AWDISCORD_PER_GUILD_SYNC", default="1").lower() not in ("0", "false", "no", "off")
+
+    def sync_guild_commands(self, guild_id: str) -> int:
+        """Register ONLY the enabled, grouped plugin commands for one server.
+
+        Guild-scoped commands appear in Discord in ~1 second (no 1-hour global
+        cache) and keep each server's `/` menu free of plugins it hasn't enabled.
+        """
+        if not guild_id or not getattr(self, "host", None) or not getattr(self, "app_id", None):
+            return 0
+        exclude = set(getattr(self, "_global_command_names", ()) or ())
+        raw = self.host.command_defs(guild=str(guild_id), grouped=True, exclude_names=exclude)
+        gcmds = with_private_option(raw)
+        gcmds, dropped = split_commands(gcmds)
+        if dropped:
+            _log(event="guild_commands_overflow", guild=str(guild_id),
+                 count=len(gcmds), dropped=[c.get("name") for c in dropped])
+        lock = getattr(self, "_guild_sync_lock", None)
+        if lock is not None:
+            with lock:
+                self._sync_commands(gcmds, str(guild_id))
+        else:
+            self._sync_commands(gcmds, str(guild_id))
+        return len(gcmds)
+
+    def _schedule_guild_sync(self, guild_id: str) -> None:
+        """Re-sync a server's slash commands off the interaction thread after /plugins changes."""
+        if not guild_id or not self._per_guild_sync_enabled() or getattr(self, "dev_guild", None):
+            return
+        if not getattr(self, "app_id", None) or getattr(self, "rest", None) is None:
+            return
+        threading.Thread(
+            target=self.sync_guild_commands, args=(str(guild_id),),
+            daemon=True, name=f"cmd-sync-{guild_id}",
+        ).start()
+
     def prepare(self) -> dict:
         """Prove the token is a bot, learn the app id, register the commands."""
         me = self.rest.me()
         if not self.app_id:
             self.app_id = str(self.rest.application()["id"])
-        cmds = commands(sorted(getattr(self.agent, "personas", {}) or {}), host=self.host)
+        personas = sorted(getattr(self.agent, "personas", {}) or {})
         voice = getattr(self, "voice", None)
-        if voice is not None:
-            cmds = cmds + voice.command_defs()
+        voice_cmds = voice.command_defs() if voice is not None else []
         home = self.dev_guild or _env("AITHER_DISCORD_HOME_GUILD_ID")
-        glob, overflow = split_commands(cmds)
-        self.rest.put_commands(self.app_id, glob)
-        if overflow:
-            _log(event="commands_overflow", global_count=len(glob), overflow=len(overflow),
-                 names=[c.get("name") for c in overflow], home=bool(home))
-        if home and (overflow or self.dev_guild):
-            # Discord allows 100 chat commands per scope. The overflow lives in the
-            # home server (operators' commands first), never a crash at boot.
-            self.rest.put_commands(self.app_id, overflow if overflow else cmds,
-                                   guild_id=home)
+        if self._per_guild_sync_enabled() and self.host is not None and not self.dev_guild:
+            glob = commands(personas, host=self.host, global_only=True, grouped=True) + voice_cmds
+            glob, overflow = split_commands(glob)
+            self._global_command_names = {
+                c["name"] for c in glob if isinstance(c, dict) and c.get("name")
+            }
+            self._sync_commands(glob, None)
+            guild_ids: list[str] = []
+            guilds_fn = getattr(self.rest, "guilds", None)
+            if callable(guilds_fn):
+                try:
+                    guild_ids = [
+                        str(g["id"]) for g in (guilds_fn() or [])
+                        if isinstance(g, dict) and g.get("id")
+                    ]
+                except (RestError, OSError):
+                    guild_ids = []
+            if not guild_ids and home:
+                guild_ids = [str(home)]
+            synced_guilds: dict[str, int] = {}
+            for gid in guild_ids:
+                synced_guilds[gid] = self.sync_guild_commands(gid)
+            _log(event="commands_per_guild_ready", global_count=len(glob),
+                 guilds=synced_guilds)
+            cmds = glob
+        else:
+            cmds = commands(personas, host=self.host) + voice_cmds
+            glob, overflow = split_commands(cmds)
+            # Commands pinned to the home server only (AWDISCORD_GUILD_ONLY_COMMANDS,
+            # comma-separated). Guild scope registers instantly and has its own create
+            # budget, so a new command is usable even when the global cap is spent.
+            pinned = {n.strip() for n in (_env("AWDISCORD_GUILD_ONLY_COMMANDS") or "").split(",") if n.strip()}
+            if pinned and home:
+                moved = [c for c in glob if c.get("name") in pinned]
+                if moved:
+                    glob = [c for c in glob if c.get("name") not in pinned]
+                    overflow = list(overflow) + moved
+            self._sync_commands(glob, None)
+            if overflow:
+                _log(event="commands_overflow", global_count=len(glob), overflow=len(overflow),
+                     names=[c.get("name") for c in overflow], home=bool(home))
+            if home and (overflow or self.dev_guild):
+                # Discord allows 100 chat commands per scope. The overflow lives in the
+                # home server (operators' commands first), never a crash at boot.
+                self._sync_commands(overflow if overflow else cmds, home)
         self.state["user"] = f"{me.get('username')}#{me.get('discriminator', '0')} ({me['id']})"
         self.state["user_id"] = str(me["id"])
         try:
@@ -1052,6 +1425,12 @@ class Bot:
             result.progress["fn"] = still_working
             payload = result.deferred()
             self._after_deferred(interaction, result)
+            if isinstance(payload, dict) and result.turn:
+                embed = build_trace_embed(
+                    result.turn, read_count=int(result.turn.get("read_count") or 0),
+                )
+                if embed is not None:
+                    payload.setdefault("embeds", []).append(embed)
             if relay and self._relay_answer(interaction, relay, payload, result.turn):
                 return
             # The edit of an ephemeral original stays ephemeral on its own (an
@@ -1549,6 +1928,8 @@ class Bot:
         there reaches the owner's model. Either way the owners get one DM.
         """
         guild_id = str((guild or {}).get("id") or "")
+        if guild_id:
+            self._schedule_guild_sync(guild_id)
         served_now = served_by_brain(getattr(self, "brains", None), guild_id,
                                      getattr(self, "served", None))
         self.owner_notice(
@@ -1787,6 +2168,124 @@ class Bot:
     #: What a turn that crashed posts, so the ack above is never left hanging.
     TURN_FAILED_TEXT = ("I couldn't finish this answer: the turn failed on our side "
                         "({error}). It has been logged; this is a bug, not your question.")
+    #: Max age (seconds) of a pending ack to auto-replay after a container restart (24h).
+    PENDING_ACK_MAX_AGE_S = 86400.0
+    _pending_acks_lock = threading.Lock()
+
+    @staticmethod
+    def _pending_acks_path() -> Path:
+        sdir = Path(_env("AWDISCORD_STATE_DIR",
+                         default=str(Path.home() / ".awdiscord")))
+        return sdir / "pending_acks.json"
+
+    @classmethod
+    def _save_pending_ack(cls, ack_id: str, msg: dict) -> None:
+        if not ack_id:
+            return
+        safe_msg = {
+            "id": str(msg.get("id") or ""),
+            "channel_id": str(msg.get("channel_id") or ""),
+            "guild_id": msg.get("guild_id"),
+            "parent_id": msg.get("parent_id"),
+            "is_thread": bool(msg.get("is_thread")),
+            "user": str(msg.get("user") or ""),
+            "bot_id": str(msg.get("bot_id") or ""),
+            "content": str(msg.get("content") or ""),
+            "author_name": str(msg.get("author_name") or ""),
+            "reference_id": str(msg.get("reference_id") or ""),
+            "reference_text": str(msg.get("reference_text") or ""),
+            "public": bool(msg.get("public")),
+            "attachments": list(msg.get("attachments") or []),
+            "role_names": list(msg.get("role_names") or []),
+        }
+        p = cls._pending_acks_path()
+        with cls._pending_acks_lock:
+            try:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                data = json.loads(p.read_text("utf-8")) if p.exists() else {}
+                if not isinstance(data, dict):
+                    data = {}
+                data[ack_id] = {
+                    "ack_id": ack_id,
+                    "channel_id": safe_msg["channel_id"],
+                    "ts": time.time(),
+                    "msg": safe_msg,
+                }
+                tmp = p.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(data), "utf-8")
+                os.replace(tmp, p)
+            except Exception as exc:  # noqa: BLE001 - best-effort persistence
+                _log(event="pending_ack_save_failed", error=type(exc).__name__)
+
+    @classmethod
+    def _clear_pending_ack(cls, ack_id: str) -> None:
+        if not ack_id:
+            return
+        p = cls._pending_acks_path()
+        with cls._pending_acks_lock:
+            try:
+                if not p.exists():
+                    return
+                data = json.loads(p.read_text("utf-8"))
+                if isinstance(data, dict) and ack_id in data:
+                    data.pop(ack_id, None)
+                    tmp = p.with_suffix(".json.tmp")
+                    tmp.write_text(json.dumps(data), "utf-8")
+                    os.replace(tmp, p)
+            except Exception as exc:  # noqa: BLE001 - best-effort cleanup
+                _log(event="pending_ack_clear_failed", error=type(exc).__name__)
+
+    def _resume_pending_acks(self) -> int:
+        """On startup, recover or close out any slow_turn_acked turns orphaned by a restart."""
+        p = self._pending_acks_path()
+        with self._pending_acks_lock:
+            try:
+                if not p.exists():
+                    return 0
+                raw = json.loads(p.read_text("utf-8"))
+                tmp = p.with_suffix(".json.tmp")
+                tmp.write_text("{}", "utf-8")
+                os.replace(tmp, p)
+            except Exception as exc:  # noqa: BLE001
+                _log(event="pending_ack_load_failed", error=type(exc).__name__)
+                return 0
+        if not isinstance(raw, dict) or not raw:
+            return 0
+        now = time.time()
+        resumed = 0
+        for ack_id, entry in raw.items():
+            if not isinstance(entry, dict):
+                continue
+            ch = str(entry.get("channel_id") or "")
+            msg = entry.get("msg")
+            age = max(0.0, now - float(entry.get("ts") or 0.0))
+            if ch and ack_id:
+                try:
+                    self.rest.request("DELETE", f"/channels/{ch}/messages/{ack_id}")
+                except RestError:
+                    pass
+            if isinstance(msg, dict) and msg.get("channel_id") and age < self.PENDING_ACK_MAX_AGE_S:
+                resumed += 1
+                _log(event="pending_ack_resumed", channel=ch, ack_id=ack_id, age_s=round(age, 1))
+                threading.Thread(target=self.handle_message, args=(msg,), daemon=True,
+                                 name="awdiscord-ack-resume").start()
+            elif ch:
+                _log(event="pending_ack_expired", channel=ch, ack_id=ack_id, age_s=round(age, 1))
+                try:
+                    payload: dict = {
+                        "content": ("I restarted while that was waiting in the model queue — "
+                                    "ping me again if you still want me to answer it."),
+                        "allowed_mentions": {"parse": []},
+                    }
+                    if isinstance(msg, dict) and msg.get("id"):
+                        payload["message_reference"] = {
+                            "message_id": str(msg["id"]),
+                            "fail_if_not_exists": False,
+                        }
+                    self.rest.create_message(ch, payload)
+                except RestError:
+                    pass
+        return resumed
 
     def _ack_when_slow(self, msg: dict, ack: dict):
         """Post ACK_TEXT as a reply if the turn is still running after the delay.
@@ -1814,13 +2313,50 @@ class Bot:
         threading.Thread(target=fire, name="awdiscord-ack", daemon=True).start()
         return done.set
 
-    def _post_ack(self, msg: dict, ack: dict, delay: float) -> None:
+    def _ensure_work_thread(self, msg: dict) -> bool:
+        """Open a Discord thread on ``msg`` (if not already in one) and re-target
+        ``msg['channel_id']`` into that thread so acks, answers, and follow-ups stay
+        tracked and resumable in one place."""
+        if not msg.get("guild_id") or msg.get("is_thread") or not msg.get("id"):
+            return False
+        orig_ch = str(msg["channel_id"])
+        anchor = str(msg["id"])
+        title = _work_thread_title(msg.get("content") or "")
         try:
-            posted = self.rest.create_message(msg["channel_id"], {
-                "content": self.ACK_TEXT, "allowed_mentions": {"parse": []},
-                "message_reference": {"message_id": msg.get("id"),
-                                      "fail_if_not_exists": False}})
+            thread = self.rest.request(
+                "POST",
+                f"/channels/{orig_ch}/messages/{anchor}/threads",
+                {"name": title, "auto_archive_duration": 1440},
+            ) or {}
+        except RestError as exc:
+            _log(event="work_thread_failed", channel=orig_ch, status=exc.status)
+            return False
+        tid = str(thread.get("id") or "")
+        if not tid:
+            return False
+        msg["parent_id"] = orig_ch
+        msg["channel_id"] = tid
+        msg["is_thread"] = True
+        msg["_work_thread_created"] = True
+        self.__dict__.setdefault("_work_threads", set()).add(tid)
+        _log(event="work_thread_created", parent=orig_ch, thread=tid, name=title)
+        return True
+
+    def _post_ack(self, msg: dict, ack: dict, delay: float) -> None:
+        if ack.get("id"):
+            self._save_pending_ack(str(ack["id"]), msg)
+            return
+        self._ensure_work_thread(msg)
+        try:
+            body: dict = {"content": self.ACK_TEXT, "allowed_mentions": {"parse": []}}
+            if not msg.get("_work_thread_created"):
+                body["message_reference"] = {
+                    "message_id": msg.get("id"),
+                    "fail_if_not_exists": False,
+                }
+            posted = self.rest.create_message(msg["channel_id"], body)
             ack["id"] = str((posted or {}).get("id") or "")
+            self._save_pending_ack(ack["id"], msg)
             _log(event="slow_turn_acked", channel=msg["channel_id"], after_s=delay)
         except RestError as exc:              # cosmetic; the answer still comes
             _log(event="slow_ack_failed", status=exc.status)
@@ -1834,6 +2370,7 @@ class Bot:
             mid = ack.get("id")
         if not mid:
             return
+        self._clear_pending_ack(mid)
         try:
             self.rest.request("DELETE", f"/channels/{channel_id}/messages/{mid}")
         except RestError as exc:              # a stale ack is noise, never an error
@@ -2038,7 +2575,16 @@ class Bot:
             _log(event="intake_taken", user=msg["user"], dm=msg.get("guild_id") is None)
             return
         turn: dict = {}
-        ack: dict = {}
+        ack: dict = {"lock": threading.Lock()}
+        if mode == "here" and _needs_work_thread(msg):
+            self._ensure_work_thread(msg)
+
+        def _live_notice_channel() -> str:
+            with ack["lock"]:
+                if mode == "here" and not msg.get("is_thread"):
+                    self._ensure_work_thread(msg)
+                return str(msg["channel_id"])
+
         # A contained answer already has its reaction; a "working on it" reply in
         # the original channel is exactly the output containment keeps out.
         stop_ack = self._ack_when_slow(msg, ack) if mode == "here" else (lambda: None)
@@ -2053,7 +2599,9 @@ class Bot:
                                            author_name=str(msg.get("author_name") or ""),
                                            # lazy: no REST spent before the
                                            # silence and abuse checks pass
-                                           about=lambda: self._turn_context(msg, mode))
+                                           about=lambda: self._turn_context(msg, mode),
+                                           resolve_channel=_live_notice_channel if mode == "here" else None,
+                                           shared_ack=ack if mode == "here" else None)
         except Exception as exc:                  # noqa: BLE001 - the ack PROMISED a reply
             # "I'll post the answer right here" must be kept: a turn that crashed
             # still gets a short honest line instead of an ack that never resolves.
@@ -2074,8 +2622,15 @@ class Bot:
                                          *(payload.get("continuation") or []),
                                          *((payload.get("long_form") or {}).get("parts") or [])):
             payload = self._ops_digest_to_dm(msg, payload)
-        if mode == "here" and msg.get("_read_count"):
-            with_footer(payload, turn_context.footer(int(msg["_read_count"])))
+        read_count = int(msg.get("_read_count") or 0)
+        if mode == "here" and read_count:
+            with_footer(payload, turn_context.footer(read_count))
+        if isinstance(payload, dict) and turn:
+            embed = build_trace_embed(
+                turn, read_count=read_count if mode == "here" else 0,
+            )
+            if embed is not None:
+                payload.setdefault("embeds", []).append(embed)
         if mode == "dm" and self._deliver_dm(msg, payload):
             return
         if mode == "bot" and self._deliver_bot_channel(msg, target, payload, turn):
@@ -2095,8 +2650,9 @@ class Bot:
             payload["content"] = payload.get("content", "") + (
                 "\n-# Full answer sent to you by DM." if dm_sent else
                 "\n-# Couldn't DM you (DMs closed?) - the full answer is in the thread.")
-        payload["message_reference"] = {"message_id": msg["id"],
-                                        "fail_if_not_exists": False}
+        if not msg.get("_work_thread_created"):
+            payload["message_reference"] = {"message_id": msg["id"],
+                                            "fail_if_not_exists": False}
         if msg.get("peer_bot"):
             # A bot reacts only to a mention: an un-pinged reply leaves the peer deaf
             # and the conversation ends after one line. Ping the replied-to peer only.
@@ -2215,12 +2771,14 @@ class Bot:
             return False
         # The DM is open: from here a failure is logged, never a second full answer
         # in the original channel.
-        for part in parts:
-            if not part:
-                continue
+        non_empty = [p for p in parts if p]
+        embeds = payload.get("embeds") or []
+        for idx, part in enumerate(non_empty):
+            body = {"content": part, "allowed_mentions": {"parse": []}}
+            if embeds and idx == len(non_empty) - 1:
+                body["embeds"] = embeds
             try:
-                self.rest.create_message(dm, {"content": part,
-                                              "allowed_mentions": {"parse": []}})
+                self.rest.create_message(dm, body)
             except RestError as exc:
                 _log(event="contained_dm_part_failed", user=user, status=exc.status)
         try:
@@ -2326,6 +2884,27 @@ class Bot:
             _log(event="speculative_requested", events=len(posted))
         return posted
 
+    def _maintenance_mode_reply(self) -> str:
+        """Return maintenance/broadcast reply text when maintenance mode is active, else ''."""
+        env_flag = _env("AWDISCORD_MAINTENANCE_MODE", default="").strip().lower()
+        default_msg = (
+            "AitherOS is currently in live broadcast mode for the NVIDIA GTC DC Agent Gauntlet — "
+            "normal platform ops are paused until after the show. Watch live: https://live.agentvs.ai/interview"
+        )
+        if env_flag in ("1", "true", "yes", "on"):
+            return _env("AWDISCORD_MAINTENANCE_MESSAGE", default="").strip() or default_msg
+        state_dir = _env("AWDISCORD_STATE_DIR", default=str(Path.home() / ".awdiscord"))
+        cfg_path = Path(_env("AWDISCORD_MAINTENANCE_FILE", default=str(Path(state_dir) / "maintenance_mode.json")))
+        try:
+            if not cfg_path.is_file():
+                return ""
+            data = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("enabled"):
+                return str(data.get("message") or "").strip() or default_msg
+        except Exception:
+            return ""
+        return ""
+
     async def dispatch_message(self, message, client_user, chat: bool = True) -> None:
         """Route one gateway message: the body of discord.py's ``on_message``.
 
@@ -2338,6 +2917,7 @@ class Bot:
             return
         is_dm = message.guild is None
         if message.author.id == client_user.id:
+            self.__dict__.setdefault("_last_bot_reply_at", {})[str(message.channel.id)] = time.monotonic()
             if is_dm and self.forwarder is not None:     # a card the bot just DMed
                 self.forwarder.note_own_message(str(message.channel.id),
                                                 _flat_text(message))
@@ -2353,10 +2933,79 @@ class Bot:
         # webhooks too: the bridge drops its own echoes structurally). Never raises,
         # never blocks -- a queue and one daemon thread (awdiscord.mirror).
         mirror.feed_guild("message", message, guild_id)
+        # Opt-in Discord -> openAW.org Live Knowledge Mirror (fail-closed, non-blocking).
+        openaw_mirror.feed_message(message)
         unserved = bool(guild_id and not served_by_brain(
             getattr(self, "brains", None), guild_id, getattr(self, "served", None)))
-        mentioned = mentions_bot(message, client_user)
+        explicit_mention = mentions_bot(message, client_user)
+        mentioned = explicit_mention
+        muted_threads = self.__dict__.get("_muted_threads")
+        if muted_threads is None:
+            muted_threads = _load_muted_threads()
+            self.__dict__["_muted_threads"] = muted_threads
+        is_thread_ch = _is_thread(message.channel)
+        if not is_dm and not bool(message.author.bot) and guild_id:
+            if is_drop_thread_request(
+                message.content or "",
+                mentioned=explicit_mention,
+                in_thread=(is_thread_ch and (
+                    channel_id in self.__dict__.get("_work_threads", set())
+                    or _is_own_thread(message.channel, client_user)
+                )),
+            ):
+                self.__dict__.setdefault("_work_threads", set()).discard(channel_id)
+                muted_threads.add(channel_id)
+                _save_muted_threads(muted_threads)
+                deb = self.__dict__.setdefault("_channel_debounce", {})
+                deb[channel_id] = deb.get(channel_id, 0) + 1
+                _log(event="thread_muted", channel=channel_id, user=str(message.author.id))
+                try:
+                    await message.reply(
+                        "Got it — stepping out of this thread. Mention me if you need me back.",
+                        mention_author=False,
+                    )
+                except Exception:
+                    pass
+                return
+            if explicit_mention and channel_id in muted_threads:
+                muted_threads.discard(channel_id)
+                _save_muted_threads(muted_threads)
+                _log(event="thread_unmuted", channel=channel_id, user=str(message.author.id))
+        if (not mentioned and not is_dm and not bool(message.author.bot) and guild_id
+                and channel_id not in muted_threads):
+            parent_id = str(getattr(message.channel, "parent_id", "") or "")
+            in_bot_ch = (
+                channel_id in self.__dict__.get("_work_threads", set())
+                or _is_own_thread(message.channel, client_user)
+                or self._channels().is_bot_channel(guild_id, channel_id, parent_id)
+                or _channel_looks_like_bot_channel(message.channel)
+            )
+            last_map = self.__dict__.setdefault("_last_bot_reply_at", {})
+            recent = (time.monotonic() - float(last_map.get(channel_id, 0.0) or 0.0)) <= _BOT_FOLLOWUP_WINDOW_S
+            if should_engage_unmentioned(
+                message,
+                client_user,
+                in_bot_channel=in_bot_ch,
+                recent_bot_reply=recent,
+            ):
+                mentioned = True
+                _log(event="unmentioned_engage", channel=channel_id,
+                     bot_channel=in_bot_ch, recent=recent,
+                     user=str(message.author.id))
         author_bot = bool(message.author.bot)
+        # Game-day / platform maintenance mode: reply cleanly in-character to direct
+        # mentions and DMs with zero LLM/GPU burn while fleet ops are paused.
+        if not author_bot and (is_dm or mentioned):
+            maint_reply = self._maintenance_mode_reply()
+            if maint_reply:
+                try:
+                    await message.reply(maint_reply, mention_author=False)
+                except Exception:
+                    try:
+                        await message.channel.send(maint_reply)
+                    except Exception:
+                        pass
+                return
         # A named peer bot that addressed us directly spends one turn of its budget;
         # nothing else is charged (an unaddressed bot line costs no budget).
         peers = getattr(self, "peers", None)
@@ -2439,7 +3088,58 @@ class Bot:
             content = _snapshot_text(message)
             forwarded = bool(content)
         content = name_mentions(content, _mentioned_people(message), str(client_user.id))
-        try:
+        for rid in _bot_managed_role_ids(message.guild, str(client_user.id)):
+            content = re.sub(rf"<@&{re.escape(rid)}>", "", content)
+        # Coalesce rapid multi-message bursts in the same guild channel/thread and
+        # serialize turns per channel so rapid lines never spawn concurrent replies.
+        author_name = str(getattr(message.author, "display_name", "")
+                          or getattr(message.author, "name", "") or "")
+        if not is_dm and not author_bot and guild_id:
+            deb = self.__dict__.setdefault("_channel_debounce", {})
+            buf = self.__dict__.setdefault("_channel_burst_buf", {})
+            if content.strip():
+                buf.setdefault(channel_id, []).append((author_name, content.strip()))
+            gen = deb.get(channel_id, 0) + 1
+            deb[channel_id] = gen
+            debounce_s = float(getattr(self, "_debounce_s", _CHANNEL_DEBOUNCE_S))
+            if debounce_s > 0:
+                await asyncio.sleep(debounce_s)
+            if deb.get(channel_id) != gen:
+                _log(event="burst_coalesced", channel=channel_id, user=str(message.author.id))
+                return
+            if channel_id in muted_threads and not explicit_mention:
+                buf.pop(channel_id, None)
+                return
+            locks = self.__dict__.setdefault("_channel_locks", {})
+            lock = locks.setdefault(channel_id, asyncio.Lock())
+        else:
+            lock = None
+            deb = None
+            buf = None
+            gen = 0
+
+        async def _run_turn() -> None:
+            if deb is not None and deb.get(channel_id) != gen:
+                _log(event="burst_coalesced", channel=channel_id, user=str(message.author.id))
+                return
+            if not is_dm and channel_id in muted_threads and not explicit_mention:
+                if buf is not None:
+                    buf.pop(channel_id, None)
+                return
+            effective_content = content
+            if buf is not None:
+                queued = buf.pop(channel_id, [])
+                if len(queued) > 1:
+                    lines = [
+                        f"- {who}: {text}" if who else f"- {text}"
+                        for who, text in queued
+                    ]
+                    effective_content = (
+                        "Address all of these follow-up messages together:\n"
+                        + "\n".join(lines)
+                    )
+                elif len(queued) == 1:
+                    effective_content = queued[0][1]
             await asyncio.to_thread(self.handle_message, {
                 "id": str(message.id), "channel_id": str(message.channel.id),
                 "parent_id": str(getattr(message.channel, "parent_id", "") or ""),
@@ -2448,10 +3148,9 @@ class Bot:
                 # may a contained answer quote this bot's own posts from here?
                 "public": _everyone_can_view(message.channel, message.guild),
                 "guild_id": str(message.guild.id) if message.guild else None,
-                "user": str(message.author.id), "content": content,
+                "user": str(message.author.id), "content": effective_content,
                 "forwarded": forwarded,
-                "author_name": str(getattr(message.author, "display_name", "")
-                                   or getattr(message.author, "name", "") or ""),
+                "author_name": author_name,
                 "bot_id": str(client_user.id),
                 "reference_id": ref_id, "reference_text": ref_text,
                 # Any author: what "this" in a server reply means (turn_context).
@@ -2464,6 +3163,13 @@ class Bot:
                 # resolves the member identically on the mention path.
                 "role_names": (_member_roles(message.author)["role_names"]
                                if message.guild else [])})
+
+        try:
+            if lock is not None:
+                async with lock:
+                    await _run_turn()
+            else:
+                await _run_turn()
         except RestError as exc:
             _log(event="message_error", status=exc.status, error=str(exc)[:200])
 
@@ -2510,6 +3216,7 @@ class Bot:
         @client.event
         async def on_thread_create(thread):
             mirror.feed_guild("thread_create", thread, _guild_of(thread))
+            openaw_mirror.feed_thread(thread)
 
         @client.event
         async def on_thread_update(before, after):
@@ -2554,6 +3261,14 @@ class Bot:
                 except Exception as exc:      # noqa: BLE001 - never fatal
                     _log(event="profile_avatar_error", persona=persona,
                          error=type(exc).__name__, detail=str(exc)[:200])
+            if not bot.state.get("pending_acks_resumed"):
+                bot.state["pending_acks_resumed"] = True
+                try:
+                    resumed = await asyncio.to_thread(bot._resume_pending_acks)
+                    if resumed:
+                        _log(event="pending_acks_resumed", count=resumed)
+                except Exception as exc:      # noqa: BLE001 - never fatal
+                    _log(event="pending_acks_resume_error", error=type(exc).__name__)
             try:
                 started = await asyncio.to_thread(bot.start_plugin_daemons)
                 if started:
@@ -2636,6 +3351,15 @@ class Bot:
                 except Exception as exc:
                     _log(event="voice_state_error", error=type(exc).__name__,
                          detail=str(exc)[:200])
+
+            if getattr(intents, "presences", False):
+                @client.event
+                async def on_presence_update(before, after):
+                    try:
+                        await voice.on_presence_update(before, after)
+                    except Exception as exc:
+                        _log(event="voice_presence_error", error=type(exc).__name__,
+                             detail=str(exc)[:200])
 
         if members:
             @client.event
@@ -2760,6 +3484,11 @@ class Bot:
             def do_GET(self):
                 if self.path == "/health":
                     self._send(200 if bot.state["connected"] else 503, bot.state)
+                elif self.path == "/openaw-mirror/status":
+                    if not self._authed():
+                        self._send(401, {"error": "bearer required"})
+                    else:
+                        self._send(200, openaw_mirror.stats())
                 elif self.path == "/voice/status":
                     if not self._authed():
                         self._send(401, {"error": "bearer required"})
@@ -2767,6 +3496,14 @@ class Bot:
                         self._send(409, {"error": "voice is not enabled"})
                     else:
                         self._send(200, bot.voice.status())
+                elif self.path == "/voice/dj/status":
+                    if not self._authed():
+                        self._send(401, {"error": "bearer required"})
+                    elif bot.voice is None:
+                        self._send(409, {"error": "voice is not enabled"})
+                    else:
+                        fn = getattr(bot.voice, "dj_status", None) or bot.voice.status
+                        self._send(200, fn())
                 elif self.path.startswith("/voice/avatar/events"):
                     if not self._authed():
                         self._send(401, {"error": "bearer required"})
@@ -2827,6 +3564,10 @@ class Bot:
                         out = bot.notify_owners(str(body.get("message") or body["content"]))
                     elif self.path == "/notify/channel":
                         out = bot.notify_channel(str(body.get("message") or body["content"]))
+                    elif self.path == "/openaw-mirror/dispatch":
+                        kind = str(body.get("kind") or "message")
+                        event_obj = body.get("event") if isinstance(body.get("event"), dict) else body
+                        out = openaw_mirror.dispatch_sync(kind, event_obj)
                     elif self.path == "/voice/join":
                         if bot.voice is None:
                             self._send(409, {"error": "voice is not enabled"})
@@ -2844,13 +3585,18 @@ class Bot:
                         bot.voice._schedule(bot.voice.leave(str(body["guild_id"])))
                         out = {"leaving": str(body["guild_id"])}
                     elif self.path in ("/voice/avatar", "/voice/emote", "/voice/notes",
-                                       "/voice/inject", "/voice/heard"):
+                                       "/voice/inject", "/voice/heard",
+                                       "/voice/now-playing", "/voice/dj"):
                         if bot.voice is None:
                             self._send(409, {"error": "voice is not enabled"})
                             return
                         if self.path == "/voice/avatar":
                             out = bot.voice.set_avatar(str(body.get("url", "")),
                                                        str(body.get("token", "")))
+                        elif self.path == "/voice/now-playing":
+                            out = bot.voice.dj_now_playing(body)
+                        elif self.path == "/voice/dj":
+                            out = bot.voice.dj_control(body)
                         elif self.path == "/voice/heard" and body.get("ping"):
                             out = bot.voice.lead_ping(str(body["guild_id"]))
                         elif self.path == "/voice/heard":
@@ -2943,6 +3689,10 @@ Mentions and DMs are non-privileged: a message that mentions the bot carries
     reactions = _env("AWDISCORD_REACTIONS") in ("1", "true", "yes")
     intents.guild_reactions = reactions
     intents.dm_reactions = reactions
+    # Presence intent is PRIVILEGED (Discord Developer Portal -> Presence Intent);
+    # opt-in via AWDISCORD_PRESENCES=1 for automatic Discord Spotify DJ sync.
+    if _env("AWDISCORD_PRESENCES") in ("1", "true", "yes"):
+        intents.presences = True
     return intents, chat, members
 
 

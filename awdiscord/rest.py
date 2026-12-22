@@ -37,7 +37,10 @@ class Rest:
             req = urllib.request.Request(API + path, data=data, method=method, headers=headers)
             try:
                 with self._open(req, timeout=self._timeout) as resp:
+                    status = int(getattr(resp, "status", 200) or 200)
                     raw = resp.read().decode("utf-8")
+                    if not (200 <= status < 300):
+                        raise RestError(status, raw[:300])
                     return json.loads(raw) if raw else None
             except urllib.error.HTTPError as exc:
                 text = exc.read().decode("utf-8", "replace")[:300]
@@ -59,6 +62,12 @@ class Rest:
     def application(self) -> dict:
         return self.request("GET", "/applications/@me")
 
+    def get_commands(self, app_id: str, guild_id: str | None = None) -> list[dict]:
+        path = f"/applications/{app_id}/commands"
+        if guild_id:
+            path = f"/applications/{app_id}/guilds/{guild_id}/commands"
+        return self.request("GET", path) or []
+
     def put_commands(self, app_id: str, commands: list[dict], guild_id: str | None = None):
         path = f"/applications/{app_id}/commands"
         if guild_id:
@@ -79,10 +88,27 @@ class Rest:
     def create_message(self, channel_id: str, payload: dict) -> dict:
         payload = dict(payload)
         payload.setdefault("allowed_mentions", {"parse": []})
-        return self.request("POST", f"/channels/{channel_id}/messages", payload)
+        try:
+            out = self.request("POST", f"/channels/{channel_id}/messages", payload)
+        except urllib.error.URLError as exc:
+            raise RestError(0, str(getattr(exc, "reason", exc))[:300]) from exc
+        if not isinstance(out, dict) or not out.get("id"):
+            raise RestError(502, "Discord create_message returned no message id")
+        return out
+
+    def edit_message(self, channel_id: str, message_id: str, payload: dict) -> dict:
+        payload = dict(payload)
+        payload.setdefault("allowed_mentions", {"parse": []})
+        return self.request("PATCH", f"/channels/{channel_id}/messages/{message_id}", payload)
 
     def dm_channel(self, user_id: str) -> dict:
-        return self.request("POST", "/users/@me/channels", {"recipient_id": str(user_id)})
+        try:
+            out = self.request("POST", "/users/@me/channels", {"recipient_id": str(user_id)})
+        except urllib.error.URLError as exc:
+            raise RestError(0, str(getattr(exc, "reason", exc))[:300]) from exc
+        if not isinstance(out, dict) or not out.get("id"):
+            raise RestError(502, "Discord dm_channel returned no channel id")
+        return out
 
     def interaction_callback(self, interaction_id: str, token: str, payload: dict):
         return self.request("POST", f"/interactions/{interaction_id}/{token}/callback",

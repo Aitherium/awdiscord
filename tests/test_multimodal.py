@@ -153,6 +153,48 @@ def test_unread_media_is_delegated_by_the_bot_never_pushed_back_to_the_member():
     assert "never ask them to contact Lyra" in prompt
 
 
+def test_a_make_or_edit_ask_on_unread_video_goes_to_iris_with_the_members_words():
+    """Owner 2026-11-19: "@Iris make it 10 seconds and high quality" reached Lyra
+    as "transcribe the soundtrack"."""
+    seen = []
+
+    def delegate(agent="", brief="", deliverable="", caller=None):
+        seen.append((agent, brief))
+        return "Delegated to iris: job `j2`."
+
+    agent = _agent()
+    host = _host([Tool("delegate", "hand work on", delegate,
+                       {"type": "object", "properties": {}}, wants_caller=True)])
+    d = Dispatcher(agent, host=host, owners=["42"])
+    d.media_reader = lambda atts: Media(
+        notes=["video clip.mp4: could not be read here"],
+        unread=["video clip.mp4 <https://cdn/c.mp4>"])
+    ask = "take this clip and make it 10 seconds and high quality"
+    d.chat("42", "g1", ask, channel="c",
+           attachments=[{"filename": "clip.mp4", "url": "https://cdn/c.mp4"}])
+    assert seen and seen[0][0] == "iris"
+    assert ask in seen[0][1] and "https://cdn/c.mp4" in seen[0][1]
+    assert "transcribe" not in seen[0][1]
+    assert "already handed it to Iris yourself" in agent.prompts[-1]
+
+
+def test_a_question_about_unread_media_still_goes_to_lyra_and_carries_the_ask():
+    seen = []
+
+    def delegate(agent="", brief="", deliverable="", caller=None):
+        seen.append((agent, brief))
+        return "Delegated to lyra: job `j3`."
+
+    host = _host([Tool("delegate", "hand work on", delegate,
+                       {"type": "object", "properties": {}}, wants_caller=True)])
+    d = Dispatcher(_agent(), host=host, owners=["42"])
+    d.media_reader = lambda atts: Media(
+        notes=["audio a.ogg: could not be read here"], unread=["audio a.ogg <https://cdn/a.ogg>"])
+    d.chat("42", "g1", "what is he saying about pricing?", channel="c",
+           attachments=[{"filename": "a.ogg", "url": "https://cdn/a.ogg"}])
+    assert seen[0][0] == "lyra" and "what is he saying about pricing?" in seen[0][1]
+
+
 # -- output: files a turn produces -----------------------------------------------------
 
 def test_a_tool_that_produces_a_file_carries_it_out_with_the_answer():

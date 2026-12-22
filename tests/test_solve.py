@@ -449,7 +449,7 @@ def test_from_env_without_a_profile_or_config_has_no_solver():
 
 def test_the_shipped_profiles_cover_the_seven_personas_with_a_valid_mode():
     cfg = solve.SolveConfig.load(str(CONFIG), str(RULES))
-    assert set(cfg.profiles) == {"atlas", "demiurge", "lyra", "hera", "vera", "iris", "saga"}
+    assert set(cfg.profiles) == {"aither", "atlas", "demiurge", "lyra", "hera", "vera", "iris", "saga"}
     for name, p in cfg.profiles.items():
         assert p["brief"].startswith(f"You are {name.capitalize()}"), name
         assert p["permission_mode"] in {"plan", "acceptEdits"}, name

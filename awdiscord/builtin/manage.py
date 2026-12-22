@@ -55,7 +55,41 @@ def _info(ctx):
     return ctx.reply("\n".join(lines), private=True)
 
 
+def _install(ctx):
+    from awdiscord import access, packs
+    from awdiscord.registry import is_remote_slug
+
+    slug = str(ctx.opt("pack", "")).strip()
+    if not is_remote_slug(slug):
+        return ctx.reply(
+            f"Expected a signed registry slug like `aitherium/smb-invoicing` (got `{slug}`).",
+            private=True,
+        )
+    gid = str(ctx.guild or "").strip()
+    if not gid or (gid not in access.served_guilds() and not access.tiers_for(ctx.host.store, gid)):
+        return ctx.reply(
+            "This server needs guild approval before installing signed remote packs. "
+            "Apply at https://www.openaw.org/discord.",
+            private=True,
+        )
+
+    def work() -> str:
+        try:
+            out = packs.install(slug, force=True, guild_id=gid, store=ctx.host.store)
+        except PluginError as exc:
+            return f"Install refused: {exc}"
+        return (
+            f"Installed **{out['name']}** `{out['version']}` from `{out.get('slug', slug)}` "
+            f"(awseal verified, sha256 `{str(out.get('sha256', ''))[:16]}...`).\n"
+            f"Commands: `/{' /'.join(out['commands'])}`. "
+            f"Run `awdiscord register --guild {gid}` and `/plugins enable {out['name']}`."
+        )
+
+    return ctx.defer(work)
+
+
 _name = Option("name", "Plugin name", required=True)
+_pack = Option("pack", "Signed registry slug (e.g. aitherium/smb-invoicing)", required=True)
 
 PLUGIN = Plugin(
     name="plugins",
@@ -69,5 +103,7 @@ PLUGIN = Plugin(
                 options=[_name], admin=True),
         Command("disable", "Turn a plugin off in this server", _toggle(False),
                 options=[_name], admin=True),
+        Command("install", "Install a signed pack from the Aitherium registry", _install,
+                options=[_pack], admin=True),
     ])],
 )

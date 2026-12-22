@@ -422,6 +422,49 @@ class HostedQuotaError(AgentError):
     """The guild's daily allowance is spent (gateway 429). Shown verbatim."""
 
 
+class OwnerFallbackAgent:
+    """A hosted guild the operator ALSO lists on the owner's lane.
+
+    The hosted route answers first. When its allowance is spent (gateway 429)
+    the turn goes to the owner's model instead of showing members the
+    "allowance used up" card: the operator explicitly chose to serve this
+    server, so a metered row must never make it go silent. A guild that is
+    not owner-listed never gets this wrapper.
+    """
+
+    def __init__(self, primary, fallback, *, guild: str = ""):
+        self._primary = primary
+        self._fallback = fallback
+        self.guild = str(guild)
+        self.base_url = str(getattr(primary, "base_url", ""))
+        self.name = str(getattr(primary, "name", ""))
+        self.sees_images = bool(getattr(primary, "sees_images", False))
+        self.last_route: dict = {}
+
+    def __getattr__(self, item):
+        return getattr(self._primary, item)
+
+    def ask(self, prompt, *, history=None, **kwargs):
+        # Local import: dispatch imports this module, so a top-level import is a cycle.
+        # A fallback that ALSO raises HostedQuotaError propagates it: the dispatcher shows
+        # the quota reply, never a crash.
+        from awdiscord.dispatch import _accepts
+        try:
+            answer = self._primary.ask(prompt, history=history, **kwargs)
+            self.last_route = dict(getattr(self._primary, "last_route", {}) or {})
+            return answer
+        except HostedQuotaError:
+            _log.warning("awdiscord brain: guild %s hosted allowance spent; "
+                         "answering on the owner's model", self.guild)
+        fwd = {k: v for k, v in kwargs.items() if _accepts(self._fallback.ask, k)}
+        if _accepts(self._fallback.ask, "history"):
+            fwd["history"] = history
+        answer = self._fallback.ask(prompt, **fwd)
+        self.last_route = dict(getattr(self._fallback, "last_route", {}) or {})
+        self.last_route["fallback"] = "owner_on_hosted_quota"
+        return answer
+
+
 def hosted_enabled() -> bool:
     """True only when the operator opted in. Unset means OFF, as today."""
     return os.getenv(HOSTED_ENV, "").strip().lower() in ("1", "true", "yes", "on")
@@ -795,6 +838,14 @@ class BrainResolver:
                              "owner's model (/model off clears the row)",
                              guild, brain.reason)
                 return self._owner_brain(user, guild)
+            if brain.mode == HOSTED and owner_listed and brain.agent is not None:
+                owner = self._owner_brain(user, guild)
+                if owner.agent is not None:
+                    brain = Brain(HOSTED, OwnerFallbackAgent(brain.agent, owner.agent,
+                                                             guild=guild),
+                                  endpoint=brain.endpoint,
+                                  credential_ref=brain.credential_ref,
+                                  model=brain.model, reason=brain.reason)
             # A paid guild never falls back to the owner's model, and OFF is the
             # default: with AWDISCORD_HOSTED unset this is exactly today's none.
             return brain

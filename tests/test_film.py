@@ -11,7 +11,8 @@ from awdiscord.plugins import build_host
 from awdiscord.store import GuildStore
 
 CHANNEL, MEMBER, STRANGER = "111", "222", "333"
-FILM_TOOLS = {"film_steer_status", "film_comment_step", "film_steer", "film_preview"}
+FILM_TOOLS = {"film_steer_status", "film_comment_step", "film_steer", "film_preview",
+              "film_chunks", "film_chunk_verdict", "film_chunk_answer"}
 
 
 @pytest.fixture
@@ -183,3 +184,83 @@ def test_the_builtin_wins_a_same_named_pack_tool_in_the_mapped_channel(mapped):
     host.add(Plugin(name="legacy-film", version="0", description="d", default_enabled=True,
                     tools=[legacy]))
     assert _tool(host, "film_steer_status").fn is film.film_steer_status
+
+
+# --------------------------------------------------------------------------- the chunk loop
+def test_chunk_tools_are_offered_only_in_the_mapped_channel(mapped):
+    host = build_host(GuildStore(":memory:"))
+    assert {"film_chunks", "film_chunk_verdict", "film_chunk_answer"} <= _names(
+        host, CHANNEL, MEMBER)
+    assert not {"film_chunks", "film_chunk_verdict", "film_chunk_answer"} & _names(
+        host, "999", MEMBER)
+
+
+def test_chunks_summary_names_the_bad_range_and_its_questions(mapped, forge):
+    view = {"project": "x-film", "package": {"script": {"version": "V9"}},
+            "counts": {"bad": 1, "good": 0, "unstated": 2, "questions_open": 1},
+            "steps": [{"step": 4, "duration": 9.0, "render": {"state": "queued"},
+                       "chunks": [{"t0": 0, "t1": 3, "verdict": None},
+                                  {"t0": 3, "t1": 6, "verdict": "bad",
+                                   "direction": "too dark"}]}],
+            "questions": [{"id": "q4-abc-change", "step": 4, "t0": 3, "t1": 6,
+                           "question": "what change?", "options": ["Fix it", "Other"]}],
+            "affected_steps": [4]}
+    forge({"film_chunks": _ok(view)})
+    out = _tool(build_host(GuildStore(":memory:")), "film_chunks").run({})
+    assert "BAD 3-6 s — too dark" in out                  # the range and the direction
+    assert "GOOD by default" in out
+    assert "q4-abc-change" in out and "what change?" in out
+    assert "Steps owing a preview render: 4" in out
+
+
+def test_a_changed_script_is_flagged_in_the_chunk_view(mapped, forge):
+    forge({"film_chunks": _ok({"project": "x-film", "counts": {},
+                               "package_changed": {"from_version": "V9", "to_version": "V10"},
+                               "steps": [], "questions": [], "affected_steps": []})})
+    out = _tool(build_host(GuildStore(":memory:")), "film_chunks").run({})
+    assert "the script changed" in out and "v9 -> v10" in out
+
+
+def test_a_bad_verdict_requires_the_direction_before_any_request(mapped, forge):
+    f = forge({})
+    out = _tool(build_host(GuildStore(":memory:")), "film_chunk_verdict").run(
+        {"step": 4, "t0": 3, "t1": 6, "verdict": "bad"})
+    assert "needs the direction" in out and f.calls == []
+
+
+def test_a_verdict_posts_the_exact_range_and_returns_questions(mapped, forge):
+    f = forge({"film_chunk_verdict": _ok({
+        "affected_steps": [4],
+        "questions": [{"id": "q4-abc-element", "question": "which part?",
+                       "options": ["Canopy", "Something else"]}]})})
+    out = _tool(build_host(GuildStore(":memory:")), "film_chunk_verdict").run(
+        {"step": 4, "t0": 3, "t1": 6, "verdict": "bad", "direction": "canopy floats"})
+    assert out.startswith("Recorded BAD on step 4, 3-6 s.")
+    assert "[q4-abc-element]" in out and "Canopy" in out
+    body = f.calls[0]["body"]
+    assert body["t0"] == 3 and body["t1"] == 6 and body["verdict"] == "bad"
+    assert body["direction"] == "canopy floats" and body["by"].startswith("discord:")
+
+
+def test_a_good_verdict_says_the_questions_are_withdrawn(mapped, forge):
+    forge({"film_chunk_verdict": _ok({"affected_steps": []})})
+    out = _tool(build_host(GuildStore(":memory:")), "film_chunk_verdict").run(
+        {"step": 4, "t0": 3, "t1": 6, "verdict": "good"})
+    assert "Recorded GOOD on step 4, 3-6 s" in out and "withdrawn" in out
+
+
+def test_a_refused_verdict_sends_them_to_the_desk(mapped, forge):
+    forge({"film_chunk_verdict": 403})
+    out = _tool(build_host(GuildStore(":memory:")), "film_chunk_verdict").run(
+        {"step": 4, "t0": 3, "t1": 6, "verdict": "bad", "direction": "x"})
+    assert "cannot record that from here" in out and "desk.example/film" in out
+
+
+def test_the_last_answer_reports_the_scene_edit(mapped, forge):
+    f = forge({"film_chunk_answer": _ok({"open": 0,
+                                         "edit": {"summary": "Canopy / Move it"}})})
+    out = _tool(build_host(GuildStore(":memory:")), "film_chunk_answer").run(
+        {"question": "q4-abc-element", "choice": "1"})
+    assert "fully specified" in out and "Canopy / Move it" in out
+    assert f.calls[0]["body"]["question"] == "q4-abc-element"
+    assert f.calls[0]["body"]["choice"] == "1"

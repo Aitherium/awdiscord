@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.6.62] - 2026-11-24
+
+- Film: the chunked review loop reaches the customer's channel. `film_chunks` reads the
+  per-step time ranges (BAD with the owner's direction, everything else GOOD by default),
+  the open questions and the steps that owe a preview render. `film_chunk_verdict` marks
+  one range exactly as the owner said it and returns the closed questions the renderer
+  needs (element / change / reference); `film_chunk_answer` answers one. No chat tool
+  renders: the preview render stays an admin's on the film desk, and the tool names the
+  steps that owe one.
+
 ## [0.6.61] - 2026-11-23
 
 - Voice: every join a bot makes on its own (standing join on `on_ready`, watchdog

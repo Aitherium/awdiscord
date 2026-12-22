@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Callable
 
+from awdiscord import command_roles
 from awdiscord.abuse import DECLINE, StrikeBook, classify, degenerate, scrub_history
 from awdiscord.agent import AgentError, AgentTimeoutError
 from awdiscord.approvals import ApprovalDesk, ApprovalError
@@ -44,6 +45,12 @@ from awdiscord.ratelimit import RateLimiter
 from awdiscord.selfhost import PREFIX as SELFHOST_PREFIX
 from awdiscord.selfhost import SelfHostWizard
 from awdiscord.served import SETUP_SHORT, SETUP_TEXT, SETUP_URL, ServedGuilds
+from awdiscord.traffic import (
+    AWDISCORD_TRAFFIC_GATE_MARKER,
+    TrafficGate,
+    format_status_lines,
+    set_default_traffic_gate,
+)
 from awdiscord.turn_context import with_context
 
 PING, COMMAND, COMPONENT, AUTOCOMPLETE = 1, 2, 3, 4
@@ -151,6 +158,8 @@ REPLY_VISIBILITY_KEY = "reply_visibility"
 VISIBILITY_MODES = ("public", "private", "bot_channel")
 DEFAULT_VISIBILITY = "public"
 SETTINGS_CMD = "settings"
+COMMAND_ROLE_CMD = "command-role"
+PLAYGROUND_CMD = "playground"
 _PRIVATE_OPTION = {"type": 5, "name": "private", "description": "Only you see the answer",
                    "required": False}
 
@@ -217,11 +226,14 @@ def with_private_option(defs: list[dict]) -> list[dict]:
     return defs
 
 
-def commands(personas: list[str] | None = None, host=None) -> list[dict]:
+def commands(personas: list[str] | None = None, host=None, *,
+             global_only: bool = False, grouped: bool = False) -> list[dict]:
     """The slash-command definitions, for PUT /applications/{id}/commands.
 
-    With a plugin ``host``, every plugin command is included too; whether it
-    answers in a given server is decided at run time by ``/plugins``.
+    With a plugin ``host``, plugin commands are included too. When
+    ``global_only=True``, only universal core + ``GLOBAL_PLUGIN_COMMANDS`` /
+    ``always_on`` plugins are returned (keeping Discord's global scope lean while
+    per-guild sync registers each server's enabled plugins separately).
     """
     # Not required: /ask with no question opens a form with room for a long paste.
     ask_options = [{"type": 3, "name": "question",
@@ -266,8 +278,45 @@ def commands(personas: list[str] | None = None, host=None) -> list[dict]:
                                    "value": "private"},
                                   {"name": "bot_channel - everyone, in the bot channel",
                                    "value": "bot_channel"}]}]},
+        {"name": COMMAND_ROLE_CMD, "description": "Scope commands on this bot to Discord roles (Manage Server)",
+         "type": 1, "contexts": [0], "integration_types": [0],
+         "default_member_permissions": str(MANAGE_GUILD),
+         "options": [
+             {"type": 1, "name": "set", "description": "Restrict a command (or * for all commands) to specific role(s)",
+              "options": [
+                  {"type": 3, "name": "command", "description": "Slash command name (without /) or * for the whole bot", "required": True},
+                  {"type": 8, "name": "role", "description": "Discord role allowed to run this command", "required": False},
+                  {"type": 3, "name": "roles", "description": "Comma-separated role names/IDs (e.g. Contributor, Maintainer or @everyone)", "required": False},
+              ]},
+             {"type": 1, "name": "clear", "description": "Remove a server role restriction for a command (or *)",
+              "options": [
+                  {"type": 3, "name": "command", "description": "Slash command name (without /) or *", "required": True},
+              ]},
+             {"type": 1, "name": "list", "description": "Show active role-based command scopes for this bot"},
+         ]},
         {"name": "status", "description": "Is the agent up, and how much can I ask", "type": 1,
          "contexts": [0, 1], "integration_types": [0]},
+        {"name": PLAYGROUND_CMD,
+         "description": "Traffic meter & immediate viral Playground queue mode (operator)",
+         "type": 1, "contexts": [0, 1], "integration_types": [0],
+         "default_member_permissions": str(ADMINISTRATOR),
+         "options": [
+             {"type": 3, "name": "action", "description": "Check status or switch mode",
+              "required": False,
+              "choices": [
+                  {"name": "status - live hardware, traffic & queue meter", "value": "status"},
+                  {"name": "on - engage Immediate Playground Queue Mode now", "value": "on"},
+                  {"name": "off - return to adaptive Auto-Surge mode", "value": "off"},
+                  {"name": "auto - adaptive Auto-Surge mode", "value": "auto"},
+                  {"name": "normal - normal direct-admit mode", "value": "normal"},
+              ]},
+             {"type": 4, "name": "seats",
+              "description": "Optional active external seat cap (0 = full waiting-room hold)",
+              "required": False, "min_value": 0, "max_value": 64},
+             {"type": 3, "name": "message",
+              "description": "Optional waiting-room banner message",
+              "required": False, "max_length": 200},
+         ]},
         {"name": "model", "description": "Run this server on its own model",
          "type": 1, "contexts": [0], "integration_types": [0],
          "options": [{
@@ -291,7 +340,9 @@ def commands(personas: list[str] | None = None, host=None) -> list[dict]:
          ]},
     ] + (_moderation_command_defs() + _message_command_defs()
          + _claim_command_defs(host)
-         + with_private_option(host.command_defs() if host is not None else []))
+         + with_private_option(
+             host.command_defs(grouped=grouped, global_only=global_only)
+             if host is not None else []))
 
 
 def _claim_command_defs(host=None) -> list[dict]:
@@ -428,7 +479,7 @@ def reply_parts(answer: str) -> dict:
     produced files (``awdiscord.outbox``). The gateway pops it before the text
     goes to Discord and uploads each file after it.
     """
-    parts = split_message(scrub_host_paths(strip_sticker_markers(answer)))
+    parts = split_message(scrub_host_paths(strip_sticker_markers(strip_thinking(answer))))
     out = {"content": parts[0], "allowed_mentions": NO_MENTIONS}
     if len(parts) > 1:
         out["continuation"] = parts[1:]
@@ -436,16 +487,200 @@ def reply_parts(answer: str) -> dict:
 
 
 #: A public-channel answer longer than this (or longer than one message) is posted
-#: as a short summary; the full text goes to the asker by DM (OccupySaaS #general,
-#: 2026-11-08: two messages of memory research posted into a public channel).
-PUBLIC_REPLY_CHARS = 700
+#: as a short first-person reply; the full text goes to the asker by DM. Normal
+#: single-message replies stay inline with headroom below Discord's 2000-char cap.
+PUBLIC_REPLY_CHARS = 1500
 PUBLIC_REPLY_ENV = "AWDISCORD_PUBLIC_REPLY_CHARS"
 SUMMARY_SENTENCES = 3
+
+#: The member asked for media to be MADE or CHANGED (not read): that work is Iris's.
+_MEDIA_WORK_RE = re.compile(
+    r"\b(?:make|remake|render|re-?render|extend|lengthen|longer|shorter|upscale|"
+    r"high[- ]?(?:quality|res)|hq|4k|1080p?|edit|recut|cut|trim|loop|animate|remix|"
+    r"restyle|generate|regenerate|redo|sharpen|enhance|interpolate|\d+\s*(?:s|sec|"
+    r"secs|seconds?)\b)", re.IGNORECASE)
 
 #: The asker said they want the whole thing in the channel.
 _WANTS_FULL_RE = re.compile(r"\b(?:full|details?|detailed)\b", re.IGNORECASE)
 _SENTENCE_RE = re.compile(r"(?<=[.!?])\s+")
 _FENCE_RE = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+
+# Internal reasoning / chain-of-thought scrubbers. Reasoning models can emit
+# <think>...</think> blocks, orphan </think> closers, or (when a reasoning
+# budget truncates mid-thought without tags) untagged monologue echoed from
+# turn_context scaffolding glued straight onto the real reply.
+_THINK_BLOCK_RE = re.compile(
+    r"<(?:think|thought|thinking|reasoning)\b[^>]*>.*?"
+    r"</(?:think|thought|thinking|reasoning)>",
+    re.IGNORECASE | re.DOTALL,
+)
+_THINK_ORPHAN_CLOSE_RE = re.compile(
+    r"^.*</(?:think|thought|thinking|reasoning)>\s*",
+    re.IGNORECASE | re.DOTALL,
+)
+_THINK_OPEN_RE = re.compile(
+    r"<(?:think|thought|thinking|reasoning)\b[^>]*>",
+    re.IGNORECASE,
+)
+_THINK_ANY_TAG_RE = re.compile(
+    r"</?(?:think|thought|thinking|reasoning)\b[^>]*>",
+    re.IGNORECASE,
+)
+_UNTAGGED_COT_START_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:thinking\s+process|internal\s+(?:reasoning|thought|monologue)|"
+    r"chain\s+of\s+thought|scratchpad|reasoning|thought)\s*:"
+    r"|the\s+message\s+(?:you(?:'re|\u2019re|\s+are)|i(?:'m|\u2019m|\s+am))\s+"
+    r"answering(?:\s+is)?\s*:"
+    r"|this\s+is\s+a\s+(?:very\s+)?(?:short|brief|ambiguous|vague)\s+message\."
+    r"\s*(?:let\s+me\s+(?:think|check|analyze|analyse)|let['\u2019]?s\s+(?:think|check|look))"
+    r"|let\s+me\s+(?:think|analyze|analyse|check|review|figure\s+out)\b"
+    r"[^\n]{0,120}\b(?:what(?:'s|\u2019s|\s+is)\s+being\s+asked|"
+    r"the\s+user(?:'s|\u2019s)?\s+message|the\s+message\s+you(?:'re|\u2019re|\s+are)|"
+    r"how\s+to\s+(?:respond|reply|answer)|what\s+they\s+mean)"
+    r"|the\s+user\s+(?:replied|said|wrote|asked|sent)\s+[\"'“‘][^\"'”’\n]{1,80}[\"'”’]"
+    r"[^\n]{0,120}\b(?:ambiguous|let\s+me\s+(?:think|check)|should\s+i|"
+    r"i\s+need\s+to\s+(?:check|think|decide|figure))"
+    r")",
+    re.IGNORECASE,
+)
+_COT_LABEL_RE = re.compile(
+    r"(?:^|\n)\s*(?:final\s+(?:answer|response|reply)|"
+    r"actual\s+(?:answer|response|reply)|draft\s+(?:response|reply)|"
+    r"my\s+(?:response|reply)|(?:response|reply))\s*:\s*\n?",
+    re.IGNORECASE,
+)
+_COT_SPLICE_RE = re.compile(
+    r"(?<=[a-z])(?="
+    r"(?:Got\s+it|Sure|Yes|No|Hey|Hi|Hello|Thanks|Thank\s+you|Sounds\s+good|"
+    r"I['\u2019](?:ll|m|d|ve)|I\s+(?:can|have|did|don['\u2019]t|will|would|just|already)|"
+    r"Let\s+me|Let['\u2019]s|Here(?:['\u2019]s|\s+is|\s+are)|Quick|One\s+quick|Good|Great|"
+    r"Happy\s+to|Of\s+course|Right|Fair|Understood|Sorry|Apologies|Makes\s+sense|"
+    r"Totally|Absolutely|Done|All\s+set|Yep|Yeah|Okay|Ok\b|On\s+it|You['\u2019]re|"
+    r"We\s+(?:can|have|should|will)|We['\u2019]re|Want\s+me\s+to|Should\s+I|"
+    r"Do\s+you\s+want|Would\s+you\s+like)\b)"
+)
+_COT_PARA_RE = re.compile(
+    r"\b(?:the\s+message\s+(?:you(?:'re|\u2019re|\s+are)|i(?:'m|\u2019m|\s+am))\s+answering|"
+    r"thinking\s+process\s*:|internal\s+(?:reasoning|thought|monologue)|"
+    r"let\s+me\s+(?:think|analyze|analyse|check\s+the\s+context|figure\s+out)|"
+    r"this\s+is\s+a\s+(?:very\s+)?(?:short|brief|ambiguous|vague)\s+message|"
+    r"what(?:'s|\u2019s|\s+is)\s+being\s+asked|"
+    r"looking\s+at\s+the\s+(?:context|conversation|recent\s+messages|thread)|"
+    r"the\s+user\s+(?:replied|said|wrote|asked|means|probably|might\s+mean)|"
+    r"given\s+the\s+(?:strong\s+)?ambiguity|"
+    r"so\s+i\s+should\s+(?:reply|respond|ask|answer|clarify)|"
+    r"i\s+should\s+(?:ask\s+one\s+clarifying|keep\s+(?:it|my\s+reply)\s+(?:short|brief)|"
+    r"respond\s+by|reply\s+with))\b",
+    re.IGNORECASE,
+)
+
+# First-person channel summary prompt and third-person meta-commentary detector.
+SUMMARY_PROMPT_PREFIX = (
+    "Rewrite your own reply below in 1 to 3 short, natural sentences for a "
+    "public chat channel. Speak directly to the person in first person "
+    "(I/we/you) — never write third-person meta-commentary like "
+    "'The answer...', 'The response...', 'This reply...', or "
+    "'The message ... was ...'. Keep ONLY facts stated in your reply; "
+    "add nothing, no preamble, no markdown headings, no internal thoughts."
+)
+_META_LEAD_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:the|this)\s+(?:answer|response|reply|message|summary|explanation|"
+    r"draft|assistant|bot|model)\s+"
+    r"(?:presents|explains|reassures|clarifies|asks|asked|suggests|suggested|"
+    r"recommends|recommended|outlines|outlined|describes|described|"
+    r"summarizes|summarises|summarized|summarised|states|stated|notes|noted|"
+    r"confirms|confirmed|offers|offered|provides|provided|gives|gave|"
+    r"tells|told|shows|showed|lists|listed|highlights|highlighted|"
+    r"addresses|addressed|covers|covered|mentions|mentioned|discusses|"
+    r"discussed|details|detailed|walks|breaks|points|concludes|concluded|"
+    r"advises|advised|warns|warned|reminds|reminded|encourages|encouraged|"
+    r"agrees|agreed|disagrees|declines|refuses|replied|responded|answered|"
+    r"says|said|focuses|emphasizes|acknowledges|proposes|proposed|invites|"
+    r"checks|informs|updates|lets|"
+    r"(?:was|is)\s+(?:too\s+)?(?:ambiguous|unclear|short|vague|brief))\b"
+    r"|(?:the|this)\s+message\s+[\"'“‘][^\"'”’\n]{1,120}[\"'”’]\s+(?:was|is)\s+(?:too\s+)?"
+    r"(?:ambiguous|unclear|short|vague|brief)\b"
+    r"|aither\s+(?:says|said|explains|explained|presents|presented|offers|"
+    r"offered|reassures|reassured|asks|asked|replied|replies|responded|"
+    r"responds|clarifies|clarified|suggests|suggested|recommends|recommended|"
+    r"provides|provided|notes|noted|confirms|confirmed|agrees|agreed)\b"
+    r"|here(?:'s|\u2019s|\s+is)\s+(?:a\s+|the\s+)?(?:short\s+|brief\s+|concise\s+|quick\s+)?summary\b"
+    r"|(?:in\s+)?summary\s*[:,]"
+    r"|tl;?dr\s*:"
+    r")",
+    re.IGNORECASE | re.DOTALL,
+)
+_META_CLAUSE_RE = re.compile(
+    r"\b(?:so|therefore|thus|and)\s+the\s+(?:response|reply|answer|assistant|bot)\s+"
+    r"(?:asks|asked|replied|replies|explained|explains|offered|offers|"
+    r"clarified|clarifies|suggested|suggests|stated|states|noted|notes|"
+    r"gave|gives|provided|provides|recommends|recommended|proposes|proposed|"
+    r"answers|answered|checks|checked|presents|presented|reassures|reassured)\b",
+    re.IGNORECASE,
+)
+
+
+def strip_thinking(text: str) -> str:
+    """Remove leaked model thinking tags or untagged chain-of-thought preambles.
+
+    Never returns an empty string when ``text`` had content; normal replies that
+    neither carry thinking tags nor open with an internal-monologue header pass
+    through untouched.
+    """
+    raw = str(text or "")
+    if not raw.strip():
+        return raw.strip()
+    out = _THINK_BLOCK_RE.sub("", raw).strip()
+    if _THINK_ORPHAN_CLOSE_RE.search(out):
+        after = _THINK_ORPHAN_CLOSE_RE.sub("", out).strip()
+        if after:
+            out = after
+    open_hit = _THINK_OPEN_RE.search(out)
+    if open_hit:
+        before = out[: open_hit.start()].strip()
+        out = before if before else _THINK_OPEN_RE.sub("", out).strip()
+    if _UNTAGGED_COT_START_RE.match(out):
+        extracted = ""
+        labels = list(_COT_LABEL_RE.finditer(out))
+        if labels:
+            cand = out[labels[-1].end():].strip()
+            if len(cand) >= 2 and cand[0] == cand[-1] and cand[0] in ('"', "'"):
+                cand = cand[1:-1].strip()
+            if cand and not _UNTAGGED_COT_START_RE.match(cand):
+                extracted = cand
+        if not extracted:
+            splices = list(_COT_SPLICE_RE.finditer(out))
+            for m in reversed(splices):
+                cand = out[m.start():].strip()
+                if len(cand) >= 12 and not _UNTAGGED_COT_START_RE.match(cand):
+                    extracted = cand
+                    break
+        if not extracted:
+            paras = [p.strip() for p in re.split(r"\n\s*\n+", out) if p.strip()]
+            idx = 0
+            while idx < len(paras) - 1 and (idx == 0 or _COT_PARA_RE.search(paras[idx])):
+                idx += 1
+            if idx > 0:
+                cand = "\n\n".join(paras[idx:]).strip()
+                if cand and not _COT_PARA_RE.search(cand):
+                    extracted = cand
+        if extracted:
+            out = extracted
+    return out if out else raw.strip()
+
+
+def is_meta_summary(text: str) -> bool:
+    """True when ``text`` slips into third-person meta-reportese instead of direct voice."""
+    t = str(text or "").strip()
+    if not t:
+        return True
+    if _THINK_ANY_TAG_RE.search(t) or _UNTAGGED_COT_START_RE.match(t):
+        return True
+    if _META_LEAD_RE.search(t) or _META_CLAUSE_RE.search(t):
+        return True
+    return False
 
 
 def resolve_public_reply_chars(value=None) -> int:
@@ -469,7 +704,7 @@ def is_long(answer: str, limit: int) -> bool:
     """True when ``answer`` is too long for a public channel at ``limit`` chars."""
     if limit <= 0:
         return False
-    text = scrub_host_paths(answer).strip()
+    text = scrub_host_paths(strip_thinking(answer)).strip()
     return len(text) > limit or len(split_message(text)) > 1
 
 
@@ -497,24 +732,27 @@ def first_sentences(text: str, limit: int, count: int = SUMMARY_SENTENCES) -> st
 
 
 def summarize(answer: str, agent, user: str, limit: int) -> tuple[str, str]:
-    """(summary, how): 1-3 sentences from the SAME agent, or the first sentences.
+    """(summary, how): 1-3 direct first-person sentences, or the first sentences.
 
-    The model summary is accepted only when it is non-empty, shorter than the
-    answer and within ``limit``; anything else (an error, a refusal, the full
-    answer echoed back) falls to the deterministic first-sentences cut, which
-    can only quote what the answer already says.
+    The model rewrite is accepted only when it is non-empty, shorter than the
+    cleaned answer, within ``limit``, non-degenerate, and speaks directly rather
+    than in third-person meta-commentary ("The answer...", "The response...",
+    "The message ... so the response asked..."). Anything else falls back to
+    the deterministic first-sentences excerpt of the cleaned answer itself.
     """
-    prompt = ("Summarise the answer below in 1 to 3 plain sentences for a public "
-              "chat channel. Use ONLY facts stated in the answer; add nothing, no "
-              "preamble, no markdown headings.\n\nANSWER:\n" + clip(answer, 6000))
+    clean = scrub_host_paths(strip_thinking(answer)).strip()
+    if not is_long(clean, limit):
+        return clean, "direct"
+    prompt = SUMMARY_PROMPT_PREFIX + "\n\nYOUR REPLY:\n" + clip(clean, 6000)
     try:
         got = agent.ask(prompt, user=user)
     except Exception:                       # noqa: BLE001 - any failure -> deterministic
         got = ""
-    got = scrub_host_paths(str(got or "")).strip()
-    if got and len(got) <= limit and len(got) < len(answer.strip()):
+    got = scrub_host_paths(strip_thinking(str(got or ""))).strip()
+    if (got and len(got) <= limit and len(got) < len(clean)
+            and not degenerate(got) and not is_meta_summary(got)):
         return got, "agent"
-    return first_sentences(scrub_host_paths(answer), limit), "first_sentences"
+    return first_sentences(clean, limit), "first_sentences"
 
 
 def public_summary_payload(answer: str, summary: str, user: str, how: str) -> dict:
@@ -524,9 +762,10 @@ def public_summary_payload(answer: str, summary: str, user: str, how: str) -> di
     are closed, posts them in a thread on the summary instead -- the full answer
     is never dropped.
     """
+    clean = scrub_host_paths(strip_thinking(answer)).strip()
     return {"content": summary, "allowed_mentions": NO_MENTIONS,
             "long_form": {"user": str(user), "how": how,
-                          "parts": split_message(scrub_host_paths(answer))}}
+                          "parts": split_message(clean)}}
 
 
 def with_sticker(payload: dict, sticker: str | None) -> dict:
@@ -589,13 +828,20 @@ class Result:
 #: Owner, 2026-11-11: "why not just let it wait until it can do it??" -- the bot
 #: used to give up after one agent timeout and ask the member to ask again.
 PATIENCE_S_DEFAULT = 840.0
+#: Channel/thread turns have no 15-minute Discord interaction-token expiry: wait
+#: until the lane recovers instead of abandoning the task (0 = unlimited).
+THREAD_PATIENCE_S_DEFAULT = 0.0
 #: Pause between attempts while the queue is full.
 RETRY_PAUSE_S = 15.0
 STILL_WORKING_TEXT = ("Still working on it - the model queue is busy. The answer "
                       "will appear here as soon as it is ready.")
-#: An AgentError whose text says the queue was full/expired is "busy", not "failed".
-_BUSY_MARKERS = ("queue", "lane", "is full", "retry after", "503", "overloaded",
-                 "busy", "expired")
+#: An AgentError whose text says the queue was full/expired OR the backend is
+#: briefly restarting/unreachable (502/503/504/connection reset) is waited out
+#: under the patience budget rather than abandoned immediately.
+_BUSY_MARKERS = ("queue", "lane", "is full", "retry after", "502", "503", "504",
+                 "overloaded", "busy", "expired", "unreachable", "bad gateway",
+                 "gateway timeout", "connection reset", "connection refused",
+                 "temporarily unavailable")
 
 
 def _is_busy(exc: Exception) -> bool:
@@ -624,8 +870,26 @@ class Dispatcher:
                  owners=(), owner_tool_loop: bool = False,
                  served: ServedGuilds | None = None, brains=None, store=None,
                  public_reply_chars: int | None = None,
-                 strikes: StrikeBook | None = None, wall_clock=time.time):
+                 strikes: StrikeBook | None = None, wall_clock=time.time,
+                 solver=None, post_solve=None,
+                 command_role_policy: dict | None = None,
+                 bot_name: str = "",
+                 traffic: TrafficGate | None = None):
         self.agent = agent
+        self.solver = solver
+        self._post_solve = post_solve
+        self.bot_name = (
+            str(bot_name or "").strip()
+            or os.environ.get("AWDISCORD_BOT_NAME", "").strip()
+            or os.environ.get("AITHER_DISCORD_AGENT", "").strip()
+            or os.environ.get("AWDISCORD_DEFAULT_PERSONA", "").strip()
+            or str(getattr(agent, "name", "") or "").strip()
+            or "aither"
+        ).lower()
+        self.command_role_policy = (
+            command_role_policy if command_role_policy is not None
+            else command_roles.load_static_policy()
+        )
         # Re-rule attempts per (guild, user); enough of them = a bot cooldown.
         self.strikes = strikes if strikes is not None else StrikeBook()
         # Moderator ignores: in the GuildStore when there is one (survives a
@@ -669,6 +933,12 @@ class Dispatcher:
         # operator: the fleet agent does not execute the bot's tools.
         self.owner_tool_loop = bool(owner_tool_loop)
         self.limiter = limiter or RateLimiter()
+        self.traffic = (
+            traffic if traffic is not None
+            else TrafficGate.from_env(bot_name=self.bot_name)
+        )
+        if self.traffic.enabled:
+            set_default_traffic_gate(self.traffic)
         self.desk = desk
         self.host = host            # awdiscord.plugins.PluginHost, or None
         if host is not None and getattr(host, "limiter", None) is None:
@@ -744,7 +1014,14 @@ class Dispatcher:
                 return self._public(interaction, name)
             if self._brain_for(interaction).mode == NONE:
                 return self._served_refusal(interaction)
+            if name == COMMAND_ROLE_CMD:
+                return self._command_role(interaction)
+            role_err = self._command_role_refusal(interaction, str(name or ""))
+            if role_err:
+                return self._reply(role_err, private=True,
+                                   log={"cmd": name, "refused": "command_role"})
             handler = {"ask": self._ask, "share": self._share, "status": self._status,
+                       PLAYGROUND_CMD: self._playground,
                        "artifact": self._artifact, SETTINGS_CMD: self._settings}.get(name)
             if handler is None and self.host is not None and self.host.owns(name):
                 return self._plugin(interaction, self.host.handle)
@@ -919,6 +1196,19 @@ class Dispatcher:
             return self._reply(f"Slow down - try again in {verdict.retry_after:g}s "
                                f"({verdict.scope} limit).", private=True,
                                log={"limited": verdict.scope})
+        brain = self._brain_for(it)
+        who = (it.get("member") or {}).get("user") or it.get("user") or {}
+        who_name = str(who.get("global_name") or who.get("username") or "")
+        t_dec = self._check_traffic(
+            user, guild=str(guild or ""), channel=str(it.get("channel_id") or ""),
+            display_name=who_name, surface=f"discord:{self.bot_name}:ask", brain=brain,
+        )
+        if not t_dec.allowed:
+            return self._reply(
+                t_dec.reply_text,
+                private=bool(private),
+                log={"cmd": "ask", "user": user, "queued": True, "band": t_dec.band, "mode": t_dec.mode},
+            )
         context = self.host.persona_for(guild) if self.host is not None else ""
         context = _join_context(context, self.expressions_context(
             guild, question, stickers=False))
@@ -926,7 +1216,6 @@ class Dispatcher:
 
         turn: dict = {}
         progress: dict = {}
-        brain = self._brain_for(it)
 
         def work() -> dict:
             agent = brain.agent
@@ -942,17 +1231,19 @@ class Dispatcher:
                                                 "role_names"),
                                             author_name=str(who.get("global_name")
                                                             or who.get("username") or ""))
-                block, read_note = "", ""
+                block, read_count, read_note = "", 0, ""
                 if callable(conversation) and mode != "none":
                     try:
-                        block, _, read_note = conversation(mode, link=link, anchor=anchor)
+                        block, read_count, read_note = conversation(mode, link=link, anchor=anchor)
                     except Exception:      # noqa: BLE001 - context never costs the answer
-                        block, read_note = "", ""
+                        block, read_count, read_note = "", 0, ""
                 footer_line[0] = read_note
                 prompt = with_context(block, question)
                 if attached:
                     prompt = self._attach(prompt, attached, agent, user, kwargs,
                                           brain=brain, guild=guild)
+                if t_dec.max_tokens and not t_dec.bypass and _accepts(agent.ask, "max_tokens"):
+                    kwargs["max_tokens"] = int(t_dec.max_tokens)
                 answer = self._patient_ask(
                     lambda: agent.ask(prompt, persona=persona, user=user, **kwargs),
                     on_slow=lambda: (progress.get("fn") or (lambda: None))())
@@ -965,12 +1256,17 @@ class Dispatcher:
             except AgentError as exc:
                 return {"content": f"The agent could not answer: {exc}",
                         "allowed_mentions": NO_MENTIONS}
+            answer = strip_thinking(answer)
             self._remember_answer(guild, user, question, answer)
             turn.update(prompt=question, reply=answer, via="ask",
                         agent=str(getattr(agent, "name", "") or ""),
                         tools=list(getattr(agent, "last_tools", None) or []),
                         route=dict(getattr(agent, "last_route", None) or {}),
-                        turn_id=str(getattr(agent, "last_turn_id", "") or ""))
+                        turn_id=str(getattr(agent, "last_turn_id", "") or ""),
+                        reasoning=str(getattr(agent, "last_reasoning", "") or ""),
+                        usage=dict(getattr(agent, "last_usage", None) or {}),
+                        elapsed_ms=int(getattr(agent, "last_elapsed_ms", 0) or 0),
+                        read_count=int(read_count or 0))
             return with_footer(with_files(reply_parts(answer), outbox), footer_line[0])
 
         footer_line = [""]
@@ -1075,6 +1371,12 @@ class Dispatcher:
         if not verdict.allowed:
             return {"content": f"Slow down - try again in {verdict.retry_after:g}s.",
                     "allowed_mentions": NO_MENTIONS}
+        t_dec = self._check_traffic(
+            user, guild=str(guild or ""), channel=str(channel or ""),
+            surface=f"discord:{self.bot_name}:action", brain=brain,
+        )
+        if not t_dec.allowed:
+            return {"content": t_dec.reply_text, "allowed_mentions": NO_MENTIONS}
         prompt = self.action_prompt(action, message, context=context)
         persona = self.host.persona_for(guild) if self.host is not None else ""
         outbox = Outbox()
@@ -1084,6 +1386,8 @@ class Dispatcher:
                                         message=str(message.get("id") or ""),
                                         outbox=outbox, brain=brain,
                                         role_names=(message or {}).get("role_names"))
+            if t_dec.max_tokens and not t_dec.bypass and _accepts(agent.ask, "max_tokens"):
+                kwargs["max_tokens"] = int(t_dec.max_tokens)
             answer = self._patient_ask(lambda: agent.ask(prompt, user=user, **kwargs))
         except HostedQuotaError as exc:
             return {"content": str(exc), "allowed_mentions": NO_MENTIONS}
@@ -1092,6 +1396,7 @@ class Dispatcher:
         except AgentError as exc:
             return {"content": f"The agent could not answer: {exc}",
                     "allowed_mentions": NO_MENTIONS}
+        answer = strip_thinking(answer)
         self._remember_answer(guild, user, clip(str(message.get("content") or ""), 1500),
                               answer)
         return with_files(reply_parts(answer), outbox)
@@ -1169,7 +1474,8 @@ class Dispatcher:
              channel: str = "", attachments: list[dict] | None = None,
              message_id: str = "", turn: dict | None = None,
              role_names=None, author_name: str = "",
-             about=None) -> dict | None:
+             about=None, resolve_channel=None,
+             shared_ack: dict | None = None) -> dict | None:
         """A message that mentions the bot (or a DM) -> the reply payload, or None.
 
         Same limits and plugin context as /ask; `/share` works on the answer too.
@@ -1214,6 +1520,12 @@ class Dispatcher:
         if not verdict.allowed:
             return {"content": f"Slow down - try again in {verdict.retry_after:g}s.",
                     "allowed_mentions": NO_MENTIONS}
+        t_dec = self._check_traffic(
+            user, guild=str(guild or ""), channel=str(channel or ""),
+            display_name=author_name, surface=f"discord:{self.bot_name}:mention", brain=brain,
+        )
+        if not t_dec.allowed:
+            return {"content": t_dec.reply_text, "allowed_mentions": NO_MENTIONS}
         context = self.host.persona_for(guild) if self.host is not None else ""
         context = _join_context(context, self.expressions_context(guild, text))
         agent = brain.agent
@@ -1221,30 +1533,75 @@ class Dispatcher:
             return {"content": SETUP_TEXT, "allowed_mentions": NO_MENTIONS}
         outbox = Outbox()
         try:
+            if callable(about):
+                about = about()
+            about_text = str(about or "")
             kwargs = self._agent_kwargs(guild, context, user, agent, text,
                                         channel=channel, message=message_id,
                                         outbox=outbox, brain=brain,
-                                        role_names=role_names, author_name=author_name)
+                                        role_names=role_names, author_name=author_name,
+                                        about=about_text)
             past = self._history.setdefault((channel, user), []) if channel else []
             # Replay without degenerate replies or re-rule asks (awdiscord.abuse).
             replay = scrub_history(past)
             if replay and _accepts(agent.ask, "history"):
                 kwargs["history"] = replay
-            if callable(about):
-                about = about()
+            if t_dec.max_tokens and not t_dec.bypass and _accepts(agent.ask, "max_tokens"):
+                kwargs["max_tokens"] = int(t_dec.max_tokens)
             # The whole message: a long paste is the point, never cut at 1500.
-            prompt = with_context(str(about or ""), clip(text, QUESTION_MAX))
+            prompt = with_context(about_text, clip(text, QUESTION_MAX))
             if attachments:
                 prompt = self._attach(prompt, attachments, agent, user, kwargs,
                                       brain=brain, guild=guild)
                 text = text or "(sent an attachment)"
+            notice_id: list[str] = []
+            last_notice: list[str] = [""]
+
+            def _update_notice(line: str) -> None:
+                if not line or line == last_notice[0]:
+                    return
+                target_ch = (str(resolve_channel() or "") if callable(resolve_channel)
+                             else "") or channel
+                if not target_ch:
+                    return
+                last_notice[0] = line
+                if shared_ack is not None:
+                    lock = shared_ack.get("lock")
+                    if lock is not None:
+                        with lock:
+                            existing = str(shared_ack.get("id") or "")
+                            if existing:
+                                self._edit_or_say(target_ch, existing, line)
+                            else:
+                                mid = self._say(target_ch, line)
+                                if mid:
+                                    shared_ack["id"] = mid
+                                    notice_id.append(mid)
+                        return
+                    existing = str(shared_ack.get("id") or "")
+                    if existing:
+                        self._edit_or_say(target_ch, existing, line)
+                    else:
+                        mid = self._say(target_ch, line)
+                        if mid:
+                            shared_ack["id"] = mid
+                            notice_id.append(mid)
+                    return
+                if notice_id:
+                    self._edit_or_say(target_ch, notice_id[0], line)
+                else:
+                    mid = self._say(target_ch, line)
+                    if mid:
+                        notice_id.append(mid)
+
             answer = self._patient_ask(
                 lambda: agent.ask(prompt, user=user, **kwargs),
-                on_slow=lambda: self._say(channel, STILL_WORKING_TEXT),
-                progress=lambda: self._say(
-                    channel, "Still working - " + (self._queue_line(
+                on_slow=lambda: _update_notice(STILL_WORKING_TEXT),
+                progress=lambda: _update_notice(
+                    "Still working - " + (self._queue_line(
                         agent, tools=bool(kwargs.get("tools"))) or "waiting on the lane")
-                    + ". The answer will post here."))
+                    + ". Keeping this thread open; the answer will post here as soon as it clears."),
+                budget=self._chat_patience())
         except HostedQuotaError as exc:
             return {"content": str(exc), "allowed_mentions": NO_MENTIONS}
         except PatienceExhaustedError as exc:
@@ -1252,6 +1609,7 @@ class Dispatcher:
         except AgentError as exc:
             return {"content": f"The agent could not answer: {exc}",
                     "allowed_mentions": NO_MENTIONS}
+        answer = strip_thinking(answer)
         answer, sticker = self._take_sticker(guild, answer)
         self._remember_answer(guild, user, text, answer)
         if turn is not None:
@@ -1259,7 +1617,10 @@ class Dispatcher:
                         agent=str(getattr(agent, "name", "") or ""),
                         tools=list(getattr(agent, "last_tools", None) or []),
                         route=dict(getattr(agent, "last_route", None) or {}),
-                        turn_id=str(getattr(agent, "last_turn_id", "") or ""))
+                        turn_id=str(getattr(agent, "last_turn_id", "") or ""),
+                        reasoning=str(getattr(agent, "last_reasoning", "") or ""),
+                        usage=dict(getattr(agent, "last_usage", None) or {}),
+                        elapsed_ms=int(getattr(agent, "last_elapsed_ms", 0) or 0))
         if channel and not degenerate(answer):
             past += [{"role": "user", "content": clip(text, 1500)},
                      {"role": "assistant", "content": clip(answer, 1500)}]
@@ -1324,6 +1685,79 @@ class Dispatcher:
                            log={"cmd": SETTINGS_CMD, "visibility": current,
                                 **({"set_by": user} if want else {})})
 
+    def _command_role_refusal(self, it: dict, cmd_name: str) -> str:
+        """Fail-closed per-guild / per-bot role check for slash commands."""
+        guild = str(it.get("guild_id") or "")
+        if not guild:
+            return ""
+        user = _user_id(it)
+        member = it.get("member") or {}
+        return command_roles.denial(
+            self.store,
+            guild,
+            cmd_name,
+            bot_name=self.bot_name,
+            member_role_ids=member.get("roles") or (),
+            member_role_names=member.get("role_names") or (),
+            is_admin=_is_admin(it),
+            is_operator=bool(user and user in self.owners),
+            static_policy=self.command_role_policy,
+        )
+
+    def _command_role(self, it: dict) -> Result:
+        """``/command-role set|clear|list``: Manage Server role scoping for any command."""
+        guild, user = str(it.get("guild_id") or ""), _user_id(it)
+        if not guild:
+            return self._reply("Run /command-role inside your server.", private=True)
+        if not (_is_admin(it) or user in self.owners):
+            return self._reply("Only server managers can configure command role scopes.",
+                               private=True, log={"cmd": COMMAND_ROLE_CMD, "refused": "not_admin"})
+        sub = _subcommand(it) or "list"
+        opts = _options(it)
+        for opt in (it.get("data") or {}).get("options") or []:
+            if isinstance(opt, dict) and opt.get("type") == SUBCOMMAND_OPTION:
+                for sub_opt in opt.get("options") or []:
+                    if isinstance(sub_opt, dict) and sub_opt.get("name"):
+                        opts[sub_opt["name"]] = sub_opt.get("value")
+                break
+        if sub == "list":
+            summary = command_roles.format_rules(
+                self.store, guild, bot_name=self.bot_name,
+                static_policy=self.command_role_policy,
+            )
+            return self._reply(summary, private=True, log={"cmd": COMMAND_ROLE_CMD, "sub": "list"})
+        if self.store is None:
+            return self._reply("This bot has no per-server store.", private=True)
+        target_cmd = str(opts.get("command") or "").strip().lstrip("/").lower()
+        if not target_cmd:
+            return self._reply("Specify a command name (e.g. `ask`, `review`) or `*` for all commands.",
+                               private=True)
+        if sub == "clear":
+            removed = command_roles.clear_rule(self.store, guild, target_cmd)
+            label = "all commands (`*`)" if target_cmd == "*" else f"`/{target_cmd}`"
+            msg = (f"Cleared server role restriction for {label}."
+                   if removed else f"No server override was set for {label}.")
+            return self._reply(msg, private=True,
+                               log={"cmd": COMMAND_ROLE_CMD, "sub": "clear", "target": target_cmd})
+        if sub == "set":
+            roles_list: list[str] = []
+            if opts.get("role"):
+                roles_list.append(str(opts["role"]).strip())
+            if opts.get("roles"):
+                roles_list.extend(x.strip() for x in str(opts["roles"]).split(",") if x.strip())
+            if not roles_list:
+                return self._reply("Pick a Discord `role` or provide `roles` (e.g. `Contributor, Maintainer` or `@everyone`).",
+                                   private=True)
+            saved = command_roles.set_rule(self.store, guild, target_cmd, roles_list)
+            shown = ", ".join(f"<@&{r}>" if r.isdigit() else f"**{r}**" for r in saved)
+            label = "all commands (`*`)" if target_cmd == "*" else f"`/{target_cmd}`"
+            return self._reply(
+                f"Saved role scope for {label} on **{self.bot_name}**: {shown} (server managers always allowed).",
+                private=True,
+                log={"cmd": COMMAND_ROLE_CMD, "sub": "set", "target": target_cmd, "roles": saved},
+            )
+        return self._reply("Unknown subcommand. Use `set`, `clear`, or `list`.", private=True)
+
     def _last_users(self) -> set[str]:
         return {author for (_guild, author) in self._last}
 
@@ -1368,6 +1802,106 @@ class Dispatcher:
         return Result({"type": MESSAGE, "data": data},
                       log={"cmd": "artifact", "user": _user_id(it), "name": record.name})
 
+    def _check_traffic(
+        self,
+        user: str,
+        *,
+        guild: str = "",
+        channel: str = "",
+        display_name: str = "",
+        surface: str = "",
+        brain: Brain | None = None,
+    ):
+        """Run the platform Traffic Meter / Playground Queue gate (no-op for guild BYO models)."""
+        from awdiscord.traffic import TrafficDecision
+        if self.traffic is None or not self.traffic.enabled:
+            return TrafficDecision(allowed=True, reason="traffic_gate_disabled")
+        # Guilds running on their own BYO model endpoint do not consume platform GPUs.
+        if brain is not None and str(getattr(brain, "mode", "") or "").lower() == "byo":
+            return TrafficDecision(allowed=True, reason="byo_model_bypass")
+        is_owner = bool(user) and str(user) in self.owners
+        dec = self.traffic.check(
+            user,
+            display_name=display_name,
+            guild_id=guild,
+            channel_id=channel,
+            surface=surface or f"discord:{self.bot_name}",
+            is_owner=is_owner,
+        )
+        if not dec.allowed and channel and user and isinstance(dec.ticket, dict):
+            tid = str(dec.ticket.get("ticket_id") or "")
+            if tid and dec.ticket.get("status") == "queued":
+                self.traffic.watch_ticket(tid, str(user), str(channel), self._ping_user)
+        return dec
+
+    def _playground(self, it: dict) -> Result:
+        """``/playground [status|on|off|auto|normal] [seats] [message]`` — operator traffic control."""
+        user = _user_id(it)
+        if not user or user not in self.owners:
+            return self._reply(
+                "Only platform operators can toggle Playground Queue Mode. "
+                "Watch the live hardware & queue meter at <https://app.aitherium.com/queue>.",
+                private=True,
+                log={"cmd": PLAYGROUND_CMD, "refused": "not_operator", "user": user},
+            )
+        if self.traffic is None or not self.traffic.enabled:
+            return self._reply(
+                "Traffic Meter is not configured on this bot (`AWDISCORD_GENESIS_URL` unset).",
+                private=True,
+            )
+        opts = _options(it)
+        action = str(opts.get("action") or "status").strip().lower()
+        seats_raw = opts.get("seats")
+        seats = int(seats_raw) if seats_raw is not None else None
+        msg = str(opts.get("message") or "").strip() or None
+        who = (it.get("member") or {}).get("user") or it.get("user") or {}
+        actor = str(who.get("username") or user)
+
+        if action == "on":
+            res = self.traffic.set_playground(
+                True, actor=f"discord:{actor}", announcement=msg, max_external_seats=seats,
+            )
+            if not res.get("ok"):
+                return self._reply(f"Failed to enable Playground Mode: {res.get('error')}", private=True)
+            snap = self.traffic.meter_snapshot()
+            lines = [
+                "🛡️ **Immediate Playground Mode ENGAGED** across web + Discord bots.",
+                "External users now enter the live FIFO waiting room (`#commons` · <https://app.aitherium.com/queue>); operators bypass untouched.",
+            ]
+            lines.extend(format_status_lines(snap))
+            return self._reply("\n".join(lines), private=True,
+                               log={"cmd": PLAYGROUND_CMD, "action": "on", "user": user})
+        if action in ("off", "auto"):
+            res = (
+                self.traffic.set_playground(False, actor=f"discord:{actor}")
+                if action == "off" and seats is None
+                else self.traffic.set_mode("auto_surge", actor=f"discord:{actor}", max_external_seats=seats)
+            )
+            if not res.get("ok"):
+                return self._reply(f"Failed to switch mode: {res.get('error')}", private=True)
+            snap = self.traffic.meter_snapshot()
+            lines = ["✅ **Playground lock released** — returned to adaptive `auto_surge` mode."]
+            lines.extend(format_status_lines(snap))
+            return self._reply("\n".join(lines), private=True,
+                               log={"cmd": PLAYGROUND_CMD, "action": action, "user": user})
+        if action == "normal":
+            res = self.traffic.set_mode("normal", actor=f"discord:{actor}", max_external_seats=seats)
+            if not res.get("ok"):
+                return self._reply(f"Failed to switch mode: {res.get('error')}", private=True)
+            snap = self.traffic.meter_snapshot()
+            lines = ["✅ Traffic Meter set to `normal` (direct-admit) mode."]
+            lines.extend(format_status_lines(snap))
+            return self._reply("\n".join(lines), private=True,
+                               log={"cmd": PLAYGROUND_CMD, "action": "normal", "user": user})
+
+        # status
+        snap = self.traffic.meter_snapshot()
+        lines = format_status_lines(snap)
+        if not lines:
+            return self._reply("Traffic Meter endpoint did not return a snapshot right now.", private=True)
+        return self._reply("\n".join(lines), private=True,
+                           log={"cmd": PLAYGROUND_CMD, "action": "status", "user": user})
+
     def _status(self, it: dict) -> Result:
         brain = self._brain_for(it)
         agent = brain.agent or self.agent
@@ -1389,6 +1923,8 @@ class Dispatcher:
             lines.append(f"endpoint: {brain.host()}")
         if brain.model:
             lines.append(f"model: {brain.model}")
+        if self.traffic is not None and self.traffic.enabled:
+            lines.extend(format_status_lines(self.traffic.meter_snapshot()))
         lines.append(f"awdiscord {self.version}".strip())
         return self._reply("\n".join(lines), private=True)
 
@@ -1632,7 +2168,7 @@ class Dispatcher:
         question = question or media.default_question()
         prompt = media.prompt(question)
         if getattr(media, "unread", None):
-            prompt += self._handed_on(media.unread, kwargs, brain)
+            prompt += self._handed_on(media.unread, kwargs, brain, question)
         if not media.images:
             return prompt
         if getattr(agent, "sees_images", False) and _accepts(agent.ask, "images"):
@@ -1664,7 +2200,7 @@ class Dispatcher:
                          f"model:\n{seen}")
 
     def _handed_on(self, unread: list[str], kwargs: dict,
-                   brain: Brain | None = None) -> str:
+                   brain: Brain | None = None, question: str = "") -> str:
         """A file that could not be read is handed to a colleague HERE, never back.
 
         Owner, 2026-11-01: a member posted a recording with "can you transcribe
@@ -1677,21 +2213,37 @@ class Dispatcher:
 
         Only the OWNER brain hands work to the fleet: a BYO server must not push
         one server's media into the owner's agent graph.
+
+        Owner, 2026-11-19: "@Iris take this clip and make it 10 seconds and high
+        quality" reached Lyra as "transcribe the soundtrack" -- the brief was fixed
+        text that dropped the request. The member's words now travel verbatim, and
+        a make/edit ask goes to Iris (media), anything else to Lyra (research).
         """
         what = "; ".join(unread)
         delegate = next((t for t in kwargs.get("tools") or []
                          if getattr(t, "name", "") == "delegate"), None)
         if delegate is not None and getattr(brain, "mode", "owner") == "owner":
-            brief = ("A Discord member posted media this bot could not read. Fetch it from "
-                     f"the link(s), transcribe what is spoken and summarise it: {what}")
+            ask = (question or "").strip()
+            if _MEDIA_WORK_RE.search(ask):
+                target, label = "iris", "Iris"
+                brief = (f"A Discord member asked, about the attached media: \"{ask}\". "
+                         "Fetch it from the link(s) and do exactly that -- match the "
+                         "duration, quality and style they asked for -- then deliver "
+                         f"the result: {what}")
+            else:
+                target, label = "lyra", "Lyra"
+                brief = ("A Discord member posted media this bot could not read"
+                         + (f" and asked: \"{ask}\"" if ask else "") + ". Fetch it from "
+                         "the link(s) and answer that; if nothing else is asked, "
+                         f"transcribe what is spoken and summarise it: {what}")
             try:
-                done = delegate.run({"agent": "lyra", "brief": brief,
+                done = delegate.run({"agent": target, "brief": brief,
                                      "deliverable": "other"})
             except Exception as exc:  # noqa: BLE001 - a hand-off failure is stated
                 done = f"the hand-off failed ({type(exc).__name__}: {str(exc)[:120]})"
-            return (f"\n\n[You could not read {what}. You already handed it to Lyra "
+            return (f"\n\n[You could not read {what}. You already handed it to {label} "
                     f"yourself: {done}\nTell the member you have passed it on and what "
-                    "you can still do; never ask them to contact Lyra or resend it.]")
+                    f"you can still do; never ask them to contact {label} or resend it.]")
         return (f"\n\n[You could not read {what}. Say plainly what you could not read and "
                 "what you need; never tell the member to go and ask another agent.]")
 
@@ -1710,7 +2262,7 @@ class Dispatcher:
             return self.agent
         return None
 
-    def _fleet_tool(self, user: str):
+    def _fleet_tool(self, user: str, guild: str = "", channel: str = ""):
         """``ask_fleet``: the operator's fleet agent as a tool of the tool loop."""
         from awdiscord.plugins import Tool
         fleet = self.owner_agent
@@ -1719,20 +2271,75 @@ class Dispatcher:
             question = str(question or "").strip()
             if not question:
                 return "ask_fleet needs a question."
+            call_kw: dict = {"user": user}
+            if guild and _accepts(fleet.ask, "guild_id"):
+                call_kw["guild_id"] = str(guild)
+            if channel and _accepts(fleet.ask, "channel_id"):
+                call_kw["channel_id"] = str(channel)
             try:
-                return fleet.ask(clip(question, 1500), user=user)
+                return fleet.ask(clip(question, 4000), **call_kw)
             except AgentError as exc:
                 return f"the fleet agent could not answer: {exc}"
 
         return Tool(
             "ask_fleet",
-            "Ask the operator's fleet agent (fleet status, memory, services, its own "
-            "tools) and get its answer. Use it for questions about the operator's "
-            "systems; it can take a minute.",
+            "Escalate to the real Aither platform agent (Genesis + full AitherOS fleet, "
+            "memory, MCP tools, services). Use whenever the owner asks for platform "
+            "status, memory, fleet actions, or anything beyond simple Discord chat.",
             ask_fleet,
             {"type": "object", "properties": {"question": {
-                "type": "string", "description": "The full question, self-contained"}},
+                "type": "string", "description": "The full question or task, self-contained"}},
              "required": ["question"]},
+            operators_only=True)
+
+    def _escalate_tool(self, user: str, channel: str = "", message: str = "",
+                       guild: str = "", about: str = ""):
+        """``escalate_to_agent``: launch a real host harness session via Solver."""
+        from awdiscord import solve as _solve
+        from awdiscord.plugins import Tool
+        solver = self.solver
+        post = self._post_solve
+
+        def escalate_to_agent(task: str = "", persona: str = "",
+                              context: str = "") -> str:
+            task = str(task or "").strip()
+            if not task:
+                return "escalate_to_agent needs a non-empty task description."
+            chosen = str(persona or getattr(solver, "persona", "") or "aither").strip().lower()
+            parts = [task]
+            if context and str(context).strip():
+                parts.append(str(context).strip())
+            if about and str(about).strip():
+                parts.append(str(about).strip())
+            if guild:
+                parts.append(f"[Discord origin: guild={guild} channel={channel} user={user}]")
+            ctx = _solve.make_ctx("\n\n".join(parts), _solve.KIND_COMMAND,
+                                  message_id=str(message or ""))
+            sid, summary = solver.start(chosen, ctx, task)
+            if sid and channel:
+                solver.watch(sid, str(channel), chosen, post,
+                             message_id=str(message or ""))
+            return summary
+
+        return Tool(
+            "escalate_to_agent",
+            "Launch a real full-capability AitherOS agent session on the host harness "
+            "(code edits, builds, appliances, PRs, deployments, host diagnostics, "
+            "multi-step research). Use immediately whenever the owner asks you to DO "
+            "real engineering or platform work; it runs asynchronously and posts the "
+            "verified completion report right back to this Discord channel.",
+            escalate_to_agent,
+            {"type": "object", "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Complete, self-contained command of what the owner wants built, fixed, investigated, or executed."},
+                "persona": {
+                    "type": "string",
+                    "description": "Optional specialist persona (default: aither; also demiurge, atlas, lyra, vera, iris, hera, saga)."},
+                "context": {
+                    "type": "string",
+                    "description": "Optional extra details, links, or constraints from the conversation."}},
+             "required": ["task"]},
             operators_only=True)
 
     GROUNDING_CHARS = 6000
@@ -1740,7 +2347,8 @@ class Dispatcher:
     def _agent_kwargs(self, guild, context: str, user: str = "", agent=None,
                       question: str = "", channel: str = "", message: str = "",
                       outbox: Outbox | None = None, brain: Brain | None = None,
-                      role_names=None, author_name: str = "") -> dict:
+                      role_names=None, author_name: str = "",
+                      about: str = "") -> dict:
         """Plugin context and tools for this server; omitted when empty so an
         agent written against the plain ask(prompt, persona, user) still works.
 
@@ -1754,13 +2362,14 @@ class Dispatcher:
         added to ``context``. Only those tools run: a mention never reaches a
         plugin's commands (``/draft`` and the like stay slash-command only).
 
-        The operator's fleet tool is attached only for the OWNER brain: a server
-        on its own endpoint must not be able to reach the owner's fleet. That
-        includes an operator in a PARTNER server whose brain is the bot's own
-        model (``BrainResolver`` reason ``partner_operator``): the fleet is one
-        ``ask_fleet`` call away, not the default path for every mention.
+        Owner escalation tools (``ask_fleet`` and ``escalate_to_agent``) are
+        attached exclusively when ``user in self.owners`` on Aitherium-controlled
+        brains (``owner`` and ``hosted`` modes -- never third-party ``byo``
+        endpoints, and never for non-owners). That way the owner can command
+        @Aither with full platform/harness capability from Home, DMs, AND
+        hosted partner servers (e.g. OccupySaaS).
         """
-        owner_turn = getattr(brain, "mode", "owner") == "owner"
+        trusted_brain = getattr(brain, "mode", "owner") in ("owner", "hosted")
         kwargs: dict = {}
         asker = self.asker_context(guild, user, author_name, role_names, question)
         if asker:
@@ -1769,11 +2378,61 @@ class Dispatcher:
                                      outbox=outbox, role_names=role_names,
                                      question=question)
                  if self.host is not None else [])
-        if (owner_turn and self.owner_tool_loop and self.owner_agent is not None
-                and user in self.owners
-                and getattr(agent or self.agent, "runs_bot_tools", True)
+        if guild:
+            rest_getter = (lambda: getattr(self.host, "rest", None)) if self.host is not None else None
+            has_guild_info = any(t.name == "guild_info" for t in tools)
+            has_rest = rest_getter is not None and rest_getter() is not None
+            if has_guild_info or has_rest:
+                from awdiscord.builtin.guild_info import make_tool as make_guild_info_tool
+                is_op = bool(user) and (
+                    user in self.owners
+                    or (self.host is not None and user in getattr(self.host, "operators", ()))
+                )
+                gi_tool = make_guild_info_tool(rest_getter, guild=str(guild), operator=is_op)
+                tools = [t for t in tools if t.name != "guild_info"] + [gi_tool]
+        can_escalate = (trusted_brain and self.owner_tool_loop
+                        and user in self.owners
+                        and getattr(agent or self.agent, "runs_bot_tools", True))
+        if (can_escalate and self.owner_agent is not None
                 and not any(t.name == "ask_fleet" for t in tools)):
-            tools = list(tools) + [self._fleet_tool(user)]
+            tools = list(tools) + [self._fleet_tool(user, guild=str(guild or ""),
+                                                    channel=str(channel or ""))]
+        if (can_escalate and self.solver is not None
+                and not any(t.name == "escalate_to_agent" for t in tools)):
+            tools = list(tools) + [self._escalate_tool(user, channel=str(channel or ""),
+                                                       message=str(message or ""),
+                                                       guild=str(guild or ""),
+                                                       about=str(about or ""))]
+        if can_escalate:
+            has_harness = bool(
+                self.solver is not None
+                or str(os.getenv("AWDISCORD_HARNESS_URL") or "").strip()
+            )
+            has_router = bool(
+                has_harness
+                or str(os.getenv("AWDISCORD_ROUTER_URL") or "").strip()
+                or str(os.getenv("AWROUTER_URL") or "").strip()
+                or str(os.getenv("AITHER_ROUTER_URL") or "").strip()
+            )
+            if has_harness or has_router:
+                from awdiscord.harness_bridge import (  # noqa: PLC0415
+                    copilot_fusion_tool,
+                    hermes_delegate_tool,
+                )
+                if has_router and not any(t.name == "copilot_fusion" for t in tools):
+                    tools = list(tools) + [copilot_fusion_tool(operators_only=True).bind({
+                        "user": str(user or ""),
+                        "guild": str(guild or ""),
+                        "channel": str(channel or ""),
+                        "operator": True,
+                    })]
+                if has_harness and not any(t.name == "hermes_delegate" for t in tools):
+                    tools = list(tools) + [hermes_delegate_tool(operators_only=True).bind({
+                        "user": str(user or ""),
+                        "guild": str(guild or ""),
+                        "channel": str(channel or ""),
+                        "operator": True,
+                    })]
         if question and not getattr(agent or self.agent, "runs_bot_tools", True):
             grounding = self._ground(tools, question)
             if grounding:
@@ -1846,7 +2505,13 @@ class Dispatcher:
         "fine, never raise it again and never ask them for evidence. Do the task they "
         "asked for now, on your best reading of their words: look a name up in the "
         "company brain or the channel when you can, and ask at most ONE short "
-        "question, at the end of an answer that already does the work.")
+        "question, at the end of an answer that already does the work. "
+        "CAPABILITY ESCALATION: Never stall, bluff, or say you cannot execute real "
+        "work. When the owner asks you to build, fix, edit code, deploy, investigate "
+        "host/infra issues, or run multi-step engineering/research work, immediately "
+        "call `escalate_to_agent` with the complete task brief and context so a real "
+        "AitherOS agent session executes it on the host and reports back here. For "
+        "live AitherOS platform status, memory, or fleet queries, call `ask_fleet`.")
 
     def operator_context(self) -> str:
         text = self.OPERATOR_CONTEXT
@@ -1938,16 +2603,61 @@ class Dispatcher:
         except ValueError:
             return float(self.patience_s)
 
-    def _say(self, channel: str, text: str) -> None:
-        """Post one interim line in the channel (best effort, never raises)."""
+    def _chat_patience(self) -> float:
+        """Channel/thread turns never give up by default (0 = unlimited)."""
+        raw = os.getenv("AWDISCORD_THREAD_PATIENCE_S")
+        if raw is not None and str(raw).strip() != "":
+            try:
+                return float(raw)
+            except ValueError:
+                return THREAD_PATIENCE_S_DEFAULT
+        if self.patience_s != PATIENCE_S_DEFAULT:
+            return float(self.patience_s)
+        return THREAD_PATIENCE_S_DEFAULT
+
+    def _say(self, channel: str, text: str) -> str:
+        """Post one interim line in the channel (best effort, never raises) and return its id."""
         rest = getattr(self.host, "rest", None) if self.host is not None else None
         if rest is None or not channel or not text:
-            return
+            return ""
         try:
-            rest.create_message(channel, {"content": text[:2000],
-                                          "allowed_mentions": NO_MENTIONS})
+            created = rest.create_message(channel, {"content": text[:2000],
+                                                    "allowed_mentions": NO_MENTIONS})
+            return str((created or {}).get("id") or "")
         except Exception as exc:  # noqa: BLE001 - a notice never costs the answer
             print(f"progress post failed: {type(exc).__name__}", flush=True)
+            return ""
+
+    def _ping_user(self, channel: str, user_id: str, text: str) -> str:
+        """Post a targeted notification pinging ONLY ``user_id`` (never @everyone or roles)."""
+        rest = getattr(self.host, "rest", None) if self.host is not None else None
+        if rest is None or not channel or not text:
+            return ""
+        try:
+            created = rest.create_message(
+                channel,
+                {
+                    "content": text[:2000],
+                    "allowed_mentions": {"parse": [], "users": [str(user_id)]},
+                },
+            )
+            return str((created or {}).get("id") or "")
+        except Exception as exc:  # noqa: BLE001
+            print(f"queue promotion ping failed: {type(exc).__name__}", flush=True)
+            return ""
+
+    def _edit_or_say(self, channel: str, message_id: str, text: str) -> None:
+        """Update an existing progress notice in place so waits never spam a channel."""
+        rest = getattr(self.host, "rest", None) if self.host is not None else None
+        if rest is None or not channel or not message_id or not text:
+            return
+        edit = getattr(rest, "edit_message", None)
+        if callable(edit):
+            try:
+                edit(channel, message_id, {"content": text[:2000],
+                                           "allowed_mentions": NO_MENTIONS})
+            except Exception as exc:  # noqa: BLE001 - a notice never costs the answer
+                print(f"progress edit failed: {type(exc).__name__}", flush=True)
 
     @staticmethod
     def _queue_line(agent, tools: bool = False) -> str:
@@ -1979,10 +2689,12 @@ class Dispatcher:
         Raises PatienceExhaustedError when the budget runs out.
         """
         budget = self._patience() if budget is None else budget
+        unlimited = budget <= 0
         start = time.monotonic()
         last: Exception | None = None
         told = False
         next_progress = 0.0
+        attempt = 0
         while True:
             try:
                 return ask()
@@ -1993,23 +2705,30 @@ class Dispatcher:
                     raise
                 last = exc
             waited = time.monotonic() - start
-            left = budget - waited
-            if left <= 1.0:
-                raise PatienceExhaustedError(waited, last)
+            if not unlimited:
+                left = budget - waited
+                if left <= 1.0:
+                    raise PatienceExhaustedError(waited, last)
+            else:
+                left = 60.0
             if not told and on_slow is not None:
                 told = True
                 try:
                     on_slow()
                 except Exception as exc:  # noqa: BLE001 - cosmetic; keep waiting
                     print(f"still-working notice failed: {type(exc).__name__}", flush=True)
+                next_progress = time.monotonic() + (120.0 if unlimited else 60.0)
             now = time.monotonic()
             if progress is not None and now >= next_progress:
-                next_progress = now + 60.0
+                next_progress = now + (120.0 if unlimited else 60.0)
                 try:
                     progress()
                 except Exception as exc:  # noqa: BLE001 - cosmetic; keep waiting
                     print(f"progress notice failed: {type(exc).__name__}", flush=True)
-            time.sleep(min(self.retry_pause_s, left))
+            pause = (min(60.0, self.retry_pause_s * (1.5 ** min(attempt, 4)))
+                     if unlimited else min(self.retry_pause_s, left))
+            attempt += 1
+            time.sleep(pause)
 
     @staticmethod
     def _gave_up_text(exc: "PatienceExhaustedError") -> str:

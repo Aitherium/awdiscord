@@ -280,7 +280,10 @@ def build_counted(*, reply_to: dict | None = None, starter: dict | None = None,
 _ABOUT_TALK_RE = re.compile(
     r"misunderstand|disagree|argu(?:e|ing|ment)|going on|what happened|conflict"
     r"|dispute|both sides|each side|who is right|crux|confus|summar|catch me up"
-    r"|tl;?dr|talking about|what is this about", re.IGNORECASE)
+    r"|tl;?dr|what\s+(?:are|were)\s+(?:they|y(?:'|\u2019)?all|everyone|people)\s+talking\s+about"
+    r"|talking\s+past\s+each\s+other|what\s+is\s+this\s+about",
+    re.IGNORECASE,
+)
 
 DISPUTE_GUIDE = (
     "This question is about the quoted conversation itself. Answer from it; never ask "

@@ -376,6 +376,31 @@ def recent_message_ids(rest, channel: str, limit: int = MAX_RECENT) -> list[str]
 
 # ── the periodic post ─────────────────────────────────────────────────────────
 
+def _entry_components(host, guild: str) -> list[dict]:
+    """Optional action rows contributed by enabled plugins (e.g. a member Info Card)."""
+    plugins = getattr(host, "plugins", None)
+    enabled = getattr(host, "enabled", None)
+    if not isinstance(plugins, dict) or not callable(enabled) or not guild:
+        return []
+    rows: list[dict] = []
+    for name, plugin in plugins.items():
+        builder = getattr(plugin, "entry_components", None)
+        if not callable(builder):
+            continue
+        try:
+            if not enabled(str(guild), name):
+                continue
+            built = builder(host, str(guild))
+        except Exception as exc:  # noqa: BLE001 - a broken hook must never block a welcome
+            log.warning("orientation: entry_components from %s failed: %s", name, exc)
+            continue
+        if isinstance(built, list):
+            for row in built:
+                if isinstance(row, dict) and len(rows) < 5:
+                    rows.append(row)
+    return rows
+
+
 def post_orientation(host, guild: str, config: dict, *, force: bool = False) -> dict:
     """Post once unless our previous orientation post is still recent.
 
@@ -402,8 +427,12 @@ def post_orientation(host, guild: str, config: dict, *, force: bool = False) -> 
     # mention in the text pings anyone.
     custom = str((config or {}).get("text") or "").strip()[:MAX_TEXT]
     content = custom or post_text(config, guild, server_name(rest, guild))
-    message = rest.create_message(channel, {"content": content, "flags": SUPPRESS_EMBEDS,
-                                            "allowed_mentions": {"parse": []}}) or {}
+    body: dict = {"content": content, "flags": SUPPRESS_EMBEDS,
+                  "allowed_mentions": {"parse": []}}
+    rows = _entry_components(host, guild)
+    if rows:
+        body["components"] = rows
+    message = rest.create_message(channel, body) or {}
     return {"posted": True, "reason": "posted",
             "message_id": str(message.get("id") or "")}
 
@@ -547,6 +576,9 @@ def flush_welcomes(host, guild: str, config: dict, now: float) -> dict:
 
     payload = {"content": welcome_text(config, guild, server_name(rest, guild), named),
                "flags": SUPPRESS_EMBEDS, "allowed_mentions": mentions_for(named)}
+    rows = _entry_components(host, guild)
+    if rows:
+        payload["components"] = rows
     # Reply to the newest "X joined" message we saw in THIS channel, so the welcome
     # sits under the join; a join message from another channel is never used.
     joins = [e for e in batch if e.get("join_message") and e.get("channel") == channel]
@@ -805,11 +837,15 @@ def _on_message(event) -> bool:
     welcome = str(claimed.get("welcome_message") or "")
     link = jump_link(event.guild, str(config["channel"]), welcome) if welcome else ""
     try:
-        rest.create_message(str(event.channel), {
+        intro_body: dict = {
             "content": intro_text(config, event.guild, user, link),
             "flags": SUPPRESS_EMBEDS, "allowed_mentions": mentions_for([user]),
             "message_reference": {"message_id": str(event.message_id),
-                                  "fail_if_not_exists": False}})
+                                  "fail_if_not_exists": False}}
+        rows = _entry_components(event.host, event.guild)
+        if rows:
+            intro_body["components"] = rows
+        rest.create_message(str(event.channel), intro_body)
     except Exception as exc:
         if _definite_refusal(exc):           # nothing posted: the member is not answered
             _update_member(store, user, lambda m: (

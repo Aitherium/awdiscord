@@ -110,8 +110,9 @@ from awvoice.loop import (
     split_sentences,
 )
 
-from awdiscord import callnotes
+from awdiscord import callnotes, dj
 from awdiscord import voice_council as council
+from awdiscord.dj import DJDeck  # noqa: F401 - re-exported for callers & live checks
 from awdiscord.hangout import AvatarFeed, parse_emote
 
 try:                       # Python 3.12 and earlier; removed in 3.13
@@ -270,6 +271,9 @@ def parse_command(text: str) -> Tuple[str, str]:
     gesture = parse_emote(t)
     if gesture:
         return "emote", gesture
+    dj_kind, dj_arg = dj.parse_dj_command(t)
+    if dj_kind:
+        return dj_kind, dj_arg
     m = _LOOKUP.match(t)
     if m:
         verb = m.group("verb").lower()
@@ -665,6 +669,25 @@ class BotThinker:
         verdict = self.dispatcher.limiter.check(user, self.guild_id or None)
         if not verdict.allowed:
             return f"Slow down - try again in {verdict.retry_after:g}s."
+        t_dec = self.dispatcher._check_traffic(
+            user,
+            guild=self.guild_id or "",
+            channel=self.channel_id or "",
+            display_name=self.user_name,
+            surface=f"discord:{getattr(self.dispatcher, 'bot_name', 'aither')}:voice",
+            brain=brain,
+        )
+        if not t_dec.allowed:
+            if t_dec.position > 0:
+                return (
+                    f"Playground queue mode is active right now — you're number {t_dec.position} in line "
+                    f"with about {max(15, int(t_dec.eta_s or 30))} seconds to go. "
+                    f"Hang out in the waiting room at app dot aitherium dot com slash queue."
+                )
+            return (
+                "Playground queue mode is active right now — you're in the waiting line and will be up shortly. "
+                "Check app dot aitherium dot com slash queue."
+            )
         agent = brain.agent if brain is not None else None
         if agent is None:
             return ("I only answer with the server owner's model. To bring your own, "
@@ -1117,6 +1140,8 @@ class _Session:
         #: An interruption paused the answer: who, and when they last made a sound.
         self._hold_user = ""
         self._hold_voice_at = 0.0
+        #: Per-session DJ deck (lazily created on first song request or sync).
+        self.dj: Optional[dj.DJDeck] = None
         if getattr(voice.config, "relay_heard", ()):
             threading.Thread(target=self._lead_heartbeat, name="awdiscord-voice-beat",
                              daemon=True).start()
@@ -1262,6 +1287,12 @@ class _Session:
         """Inbound speech (16 kHz mono) from ``user_id``; True when it barged in."""
         config = self.voice.config
         user_id = str(user_id)
+        # Gently duck background music while a human is talking so speech stays clear.
+        deck = getattr(self, "dj", None)
+        if deck is not None and deck.playing:
+            mixer = deck.mixer
+            if mixer is not None and pcm_rms(pcm16k) >= config.speech_rms:
+                mixer.duck_for_human(0.75)
         # In a wake-word room people talk to EACH OTHER over Aither; only the person
         # it is answering can talk over it ("Aither, stop" from anyone else still
         # lands as the next utterance).
@@ -1947,9 +1978,25 @@ class _Session:
                 self.stop_notes(user_name)
             elif self.player.active:
                 self.barge_in(str(user_id))
+            elif self.dj is not None and (self.dj.current is not None or self.dj.sync.enabled):
+                self.dj.stop()
+                self.say("Stopped the music.")
             return
         if kind in ("notes_pause", "notes_resume"):
-            self.pause_notes(user_name, kind == "notes_pause")
+            if self.notes is not None:
+                self.pause_notes(user_name, kind == "notes_pause")
+            elif self.dj is not None and self.dj.current is not None:
+                if kind == "notes_pause":
+                    self.dj.pause()
+                    self.say("Paused the music.")
+                else:
+                    self.dj.resume()
+                    self.say("Resuming the music.")
+            else:
+                self.pause_notes(user_name, kind == "notes_pause")
+            return
+        if kind.startswith("dj_"):
+            self._handle_dj_spoken(kind, arg, str(user_id), user_name)
             return
         taking = (self.notes or self._closing) is not None
         if taking:
@@ -2046,6 +2093,94 @@ class _Session:
         self.say(("Watch this." if gesture == "DANCE" else "Sure.") if ok else
                  "I have no body on screen right now, so I can only say it.")
         return ok
+
+    # -- DJ deck -------------------------------------------------------------
+    def ensure_dj(self) -> dj.DJDeck:
+        """Return (or lazily create) this session's DJ deck."""
+        deck = self.dj
+        if deck is not None:
+            return deck
+        avatar = getattr(self.voice, "avatar", None)
+        deck = dj.DJDeck(
+            self.guild_id,
+            self.channel_id,
+            attach_mixer=lambda mixer: self.voice._attach_mixer(self.guild_id, mixer),
+            say=self.say,
+            emote=(avatar.emote if avatar is not None and avatar.configured else None),
+            post_card=self.voice._post_or_edit_dj_card,
+            on_status_change=self.voice._set_dj_presence,
+            log=self.voice.log,
+        )
+        self.dj = deck
+        return deck
+
+    def _handle_dj_spoken(self, kind: str, arg: str, user_id: str,
+                          user_name: str) -> None:
+        """Execute a spoken DJ command off the STT worker so lookups never block."""
+        deck = self.ensure_dj()
+        if kind in ("dj_play", "dj_queue"):
+            play_now = (kind == "dj_play" and deck.current is None)
+            self.say(f"Looking up {arg}." if play_now else f"Queueing {arg}.")
+            self._side("dj-req", self._run_dj_request, deck, arg, user_name,
+                       user_id, play_now)
+            return
+        if kind == "dj_skip":
+            nxt = deck.skip()
+            if nxt is None:
+                self.say("Skipped. The queue is empty.")
+            elif not deck.dj_mode:
+                self.say(f"Skipping to {nxt.display_title()}.")
+            return
+        if kind == "dj_pause":
+            self.say("Paused the music." if deck.pause() else "Nothing is playing.")
+            return
+        if kind == "dj_resume":
+            self.say("Resuming the music." if deck.resume() else "Nothing is paused.")
+            return
+        if kind == "dj_stop":
+            deck.stop()
+            self.say("Stopped the music.")
+            return
+        if kind == "dj_volume":
+            if arg.startswith(("+", "-")):
+                pct = deck.adjust_volume(int(arg))
+            else:
+                pct = deck.set_volume(int(arg))
+            self.say(f"Volume at {pct} percent.")
+            return
+        if kind == "dj_now":
+            self.say(deck.spoken_status())
+            return
+        if kind == "dj_sync_on":
+            deck.enable_sync(user_id=user_id, user_name=user_name, source="auto")
+            self._side("dj-sync", self.voice._sync_member_now, self.guild_id,
+                       user_id, user_name)
+            self.say("Synced up. I'll follow what you're listening to.")
+            return
+        if kind == "dj_sync_off":
+            deck.disable_sync()
+            self.say("Stopped syncing to your music.")
+            return
+        if kind == "dj_mode":
+            on = arg != "off"
+            deck.set_dj_mode(on)
+            self.say("DJ mode is on. Tell me what you want to hear!" if on
+                     else "DJ mode announcements are off. Music stays on.")
+
+    def _run_dj_request(self, deck: dj.DJDeck, query: str, user_name: str,
+                        user_id: str, play_now: bool) -> None:
+        try:
+            track, started = deck.request(
+                query, user_name=user_name, user_id=user_id,
+                play_now=play_now, announce=True,
+            )
+        except Exception as exc:  # noqa: BLE001 - spoken error keeps call alive
+            self.voice.log(event="dj_request_error", guild=self.guild_id,
+                           query=query[:120], error=str(exc)[:180])
+            self.say(f"I couldn't find or play {query}. Try another title or link.")
+            return
+        if not started:
+            self.say(f"Queued {track.display_title()}.")
 
     # -- speaking outside a turn ---------------------------------------------
     def say(self, text: str, *, cache: bool = False,
@@ -2401,6 +2536,9 @@ class _Session:
                 self._closing = notes
                 self._side("notes", self._finish_notes, notes)
         self._stop.set()
+        deck = getattr(self, "dj", None)
+        if deck is not None:
+            deck.close()
         self.player.close()
 
 
@@ -2533,6 +2671,7 @@ class DiscordVoice:
                           "choices": [{"name": "status", "value": "status"},
                                       {"name": "on", "value": "on"},
                                       {"name": "off", "value": "off"}]}]},
+            dj.dj_command_def(),
         ]
 
     def calls_command(self, guild_id: str, user_id: str, mode: str = "status") -> str:
@@ -2582,13 +2721,23 @@ class DiscordVoice:
         return "\n".join(lines)
 
     def intercept(self, interaction: dict) -> bool:
-        """Handle /join or /leave before the text dispatcher sees them (blocking)."""
+        """Handle /join, /leave, /calls, /dj and DJ card buttons/modals (blocking)."""
+        itype = int(interaction.get("type") or 2)
         data = interaction.get("data") or {}
+        cid = str(data.get("custom_id") or "")
+        if itype == 3 and cid.startswith(dj.DJ_CUSTOM_PREFIX):
+            self._handle_dj_button(interaction, cid)
+            return True
+        if itype == 5 and cid == dj.DJ_MODAL_REQUEST:
+            self._handle_dj_modal(interaction)
+            return True
         name = str(data.get("name") or "")
-        if name not in ("join", "leave", "calls"):
+        if name not in ("join", "leave", "calls", "dj"):
             return False
         guild_id = str(interaction.get("guild_id") or "")
-        user = ((interaction.get("member") or {}).get("user") or {}).get("id") or ""
+        user_obj = (interaction.get("member") or {}).get("user") or {}
+        user = str(user_obj.get("id") or "")
+        user_name = str(user_obj.get("global_name") or user_obj.get("username") or user)
         if not guild_id:
             self._answer(interaction, "Voice commands only work inside a server.")
             return True
@@ -2603,6 +2752,9 @@ class DiscordVoice:
         if self.client is None:
             self._answer(interaction, "The bot is still starting; try again in a moment.")
             return True
+        if name == "dj":
+            self._handle_dj_slash(interaction, guild_id, user, user_name, data)
+            return True
         if name == "leave":
             self.pin(guild_id)                    # a deliberate leave releases any pin
             self._schedule(self.leave(guild_id))
@@ -2615,6 +2767,461 @@ class DiscordVoice:
         self._schedule(self.join_from_interaction(guild_id, str(user), channel_id))
         self._answer(interaction, "Joining voice — talk whenever you are ready.")
         return True
+
+    def _answer_payload(self, interaction: dict, payload: dict) -> None:
+        try:
+            self.bot.rest.interaction_callback(
+                interaction["id"], interaction["token"], payload)
+        except Exception as exc:
+            self.log(event="voice_answer_error", error=type(exc).__name__,
+                     detail=str(exc)[:200])
+
+    def _post_or_edit_dj_card(self, channel_id: str, message_id: str,
+                              payload: dict) -> str:
+        """Edit the existing Now Playing card in-place, or post a new one."""
+        rest = getattr(self.bot, "rest", None)
+        if rest is None or not channel_id:
+            return ""
+        if message_id:
+            try:
+                rest.request("PATCH", f"/channels/{channel_id}/messages/{message_id}",
+                             payload)
+                return str(message_id)
+            except Exception:  # noqa: BLE001 - deleted/expired message -> post fresh
+                pass
+        try:
+            sent = rest.create_message(str(channel_id), payload)
+            return str((sent or {}).get("id") or "")
+        except Exception as exc:  # noqa: BLE001
+            self.log(event="dj_card_post_error", channel=channel_id,
+                     error=type(exc).__name__, detail=str(exc)[:160])
+            return ""
+
+    def _set_dj_presence(self, channel_id: str, status_text: str) -> None:
+        """Show live DJ status both under the Voice Channel and on Aither's bot profile."""
+        rest = getattr(self.bot, "rest", None)
+        if rest is not None and channel_id and _SNOWFLAKE.fullmatch(str(channel_id)):
+            try:
+                rest.request("PUT", f"/channels/{channel_id}/voice-status",
+                             {"status": (status_text or "")[:500]})
+            except Exception as exc:  # noqa: BLE001 - guild may lack SET_VOICE_CHANNEL_STATUS
+                self.log(event="dj_voice_status_skip", channel=channel_id,
+                         error=str(exc)[:120])
+
+        # Compute aggregate bot presence across active DJ decks
+        active_line = ""
+        for s in list(self._sessions.values()):
+            d = getattr(s, "dj", None)
+            if d is not None:
+                line = d.status_line()
+                if line:
+                    active_line = line
+                    break
+        if self.client is not None and getattr(self.client, "loop", None) is not None:
+            self._schedule(self._apply_bot_presence(active_line))
+
+    async def _apply_bot_presence(self, text: str) -> None:
+        try:
+            import discord
+            if text:
+                # Strip leading "🎧 DJing: " for Discord's built-in "Listening to ..." prefix
+                clean = re.sub(r"^🎧\s*DJing:\s*", "", text).strip()
+                act = discord.Activity(
+                    type=discord.ActivityType.listening,
+                    name=clean[:128],
+                )
+            else:
+                act = None
+            await self.client.change_presence(activity=act)
+        except Exception as exc:  # noqa: BLE001
+            self.log(event="dj_presence_error", error=str(exc)[:120])
+
+    def _ensure_session_sync(self, guild_id: str, user_id: str) -> Optional["_Session"]:
+        """Return the active voice session, auto-joining the user's channel if needed."""
+        session = self._sessions.get(str(guild_id))
+        if session is not None:
+            return session
+        if self.client is None:
+            return None
+        try:
+            fut = asyncio.run_coroutine_threadsafe(
+                self.join_from_interaction(guild_id, user_id), self.client.loop)
+            fut.result(timeout=20)
+        except Exception as exc:  # noqa: BLE001
+            self.log(event="dj_autojoin_error", guild=guild_id,
+                     error=type(exc).__name__, detail=str(exc)[:160])
+            return None
+        return self._sessions.get(str(guild_id))
+
+    def _handle_dj_slash(self, interaction: dict, guild_id: str, user_id: str,
+                         user_name: str, data: dict) -> None:
+        opts = data.get("options") or []
+        sub = opts[0] if opts and isinstance(opts[0], dict) else {}
+        sub_name = str(sub.get("name") or "queue")
+        sub_opts = {str(o.get("name") or ""): o.get("value")
+                    for o in (sub.get("options") or []) if isinstance(o, dict)}
+        chan_id = str(interaction.get("channel_id") or "")
+
+        if sub_name == "play":
+            song = str(sub_opts.get("song") or "").strip()
+            play_now = bool(sub_opts.get("now", False))
+            if not song:
+                self._answer(interaction, "Give me a song name, artist, or URL.", private=True)
+                return
+            self._answer(interaction, f"🎧 Looking up **{song}**...")
+
+            def _do_play() -> None:
+                session = self._ensure_session_sync(guild_id, user_id)
+                if session is None:
+                    self.post_text(chan_id, "Join a voice channel first so I know where to spin!")
+                    return
+                deck = session.ensure_dj()
+                if chan_id:
+                    deck.card_channel_id = chan_id
+                try:
+                    deck.request(song, user_name=user_name, user_id=user_id,
+                                 play_now=play_now, announce=True)
+                except Exception as exc:  # noqa: BLE001
+                    self.post_text(chan_id or session.channel_id,
+                                   f"Couldn't play **{song}**: {str(exc)[:180]}")
+
+            self._offload(_do_play)
+            return
+
+        if sub_name == "sync":
+            mode = str(sub_opts.get("mode") or "toggle").lower()
+            session = self._sessions.get(guild_id)
+            if mode in ("on", "toggle") and session is None:
+                self._answer(interaction, "🔄 Joining voice and syncing to what you're listening to...")
+
+                def _do_sync_join() -> None:
+                    s = self._ensure_session_sync(guild_id, user_id)
+                    if s is None:
+                        self.post_text(chan_id, "Join a voice channel first, then `/dj sync on`.")
+                        return
+                    deck = s.ensure_dj()
+                    if chan_id:
+                        deck.card_channel_id = chan_id
+                    deck.enable_sync(user_id=user_id, user_name=user_name, source="auto")
+                    self._sync_member_now(guild_id, user_id, user_name)
+
+                self._offload(_do_sync_join)
+                return
+
+            if session is None:
+                self._answer(interaction, "I'm not in voice right now. Use `/join` or `/dj sync on`.",
+                             private=True)
+                return
+            deck = session.ensure_dj()
+            if chan_id:
+                deck.card_channel_id = chan_id
+            if mode == "status":
+                self._answer_payload(interaction, {"type": 4, "data": deck.render_card()})
+                return
+            turn_on = (not deck.sync.enabled) if mode == "toggle" else (mode == "on")
+            if turn_on:
+                deck.enable_sync(user_id=user_id, user_name=user_name, source="auto")
+                self._offload(self._sync_member_now, guild_id, user_id, user_name)
+                self._answer(
+                    interaction,
+                    f"🔄 **Live sync ON** for **{user_name}** — automatically following "
+                    f"your PC music (YouTube Music / Spotify / browser). Hop into <#{session.channel_id}> to listen!",
+                )
+            else:
+                deck.disable_sync()
+                self._answer(interaction, "🔄 **Live sync OFF.**")
+            return
+
+        session = self._sessions.get(guild_id)
+        if session is None:
+            self._answer(interaction, "I'm not in a voice channel yet — use `/dj play <song>` or `/join`.",
+                         private=True)
+            return
+        deck = session.ensure_dj()
+        if chan_id:
+            deck.card_channel_id = chan_id
+
+        if sub_name == "queue":
+            self._answer_payload(interaction, {"type": 4, "data": deck.render_card()})
+            return
+        if sub_name == "skip":
+            nxt = deck.skip()
+            msg = f"⏭️ Skipped to **{nxt.display_title()}**." if nxt else "⏭️ Skipped. Queue is now empty."
+            self._answer(interaction, msg)
+            return
+        if sub_name == "pause":
+            paused = deck.toggle_pause()
+            self._answer(interaction, "⏸️ Paused." if paused else "▶️ Resumed.")
+            return
+        if sub_name == "stop":
+            deck.stop()
+            self._answer(interaction, "⏹️ Stopped the music and cleared the queue.")
+            return
+        if sub_name == "volume":
+            pct = deck.set_volume(int(sub_opts.get("level") or 45))
+            self._answer(interaction, f"🔊 Volume set to **{pct}%**.")
+            return
+        if sub_name == "mode":
+            on = str(sub_opts.get("state") or "on").lower() == "on"
+            deck.set_dj_mode(on)
+            self._answer(interaction, "🎙️ **DJ Host mode ON** — I'll intro tracks and dance!"
+                         if on else "🎙️ **DJ Host mode OFF** — quiet transitions.")
+            return
+        if sub_name == "clear":
+            n = deck.clear_queue()
+            self._answer(interaction, f"Cleared **{n}** queued track(s).")
+            return
+        self._answer_payload(interaction, {"type": 4, "data": deck.render_card()})
+
+    def _handle_dj_button(self, interaction: dict, cid: str) -> None:
+        action = cid[len(dj.DJ_CUSTOM_PREFIX):]
+        if action == "request":
+            self._answer_payload(interaction, dj.request_modal_payload())
+            return
+        guild_id = str(interaction.get("guild_id") or "")
+        session = self._sessions.get(guild_id)
+        if session is None:
+            self._answer(interaction, "I'm not in voice right now. Use `/dj play` to start!",
+                         private=True)
+            return
+        deck = session.ensure_dj()
+        msg_id = str((interaction.get("message") or {}).get("id") or "")
+        chan_id = str(interaction.get("channel_id") or "")
+        if msg_id:
+            deck.card_message_id = msg_id
+        if chan_id:
+            deck.card_channel_id = chan_id
+        user_obj = (interaction.get("member") or {}).get("user") or {}
+        user_id = str(user_obj.get("id") or "")
+        user_name = str(user_obj.get("global_name") or user_obj.get("username") or user_id)
+
+        if action == "toggle":
+            deck.toggle_pause()
+        elif action == "skip":
+            deck.skip()
+        elif action == "voldown":
+            deck.adjust_volume(-15)
+        elif action == "volup":
+            deck.adjust_volume(15)
+        elif action == "stop":
+            deck.stop()
+        elif action == "shuffle":
+            deck.shuffle()
+        elif action == "djmode":
+            deck.set_dj_mode(not deck.dj_mode)
+        elif action == "sync":
+            if deck.sync.enabled:
+                deck.disable_sync()
+            else:
+                deck.enable_sync(user_id=user_id, user_name=user_name, source="auto")
+                self._offload(self._sync_member_now, guild_id, user_id, user_name)
+
+        self._answer_payload(interaction, {"type": 7, "data": deck.render_card()})
+
+    def _handle_dj_modal(self, interaction: dict) -> None:
+        guild_id = str(interaction.get("guild_id") or "")
+        chan_id = str(interaction.get("channel_id") or "")
+        user_obj = (interaction.get("member") or {}).get("user") or {}
+        user_id = str(user_obj.get("id") or "")
+        user_name = str(user_obj.get("global_name") or user_obj.get("username") or user_id)
+        query = ""
+        for row in (interaction.get("data") or {}).get("components") or []:
+            for comp in (row.get("components") or []):
+                if comp.get("custom_id") == "query":
+                    query = str(comp.get("value") or "").strip()
+        if not query:
+            self._answer(interaction, "No song entered.", private=True)
+            return
+        self._answer(interaction, f"🎧 Request received: **{query}**", private=True)
+
+        def _do_req() -> None:
+            session = self._ensure_session_sync(guild_id, user_id)
+            if session is None:
+                self.post_text(chan_id, "Join a voice channel first so I can play your request!")
+                return
+            deck = session.ensure_dj()
+            if chan_id:
+                deck.card_channel_id = chan_id
+            try:
+                deck.request(query, user_name=user_name, user_id=user_id,
+                             play_now=False, announce=True)
+            except Exception as exc:  # noqa: BLE001
+                self.post_text(chan_id or session.channel_id,
+                               f"Couldn't queue **{query}**: {str(exc)[:180]}")
+
+        self._offload(_do_req)
+
+    # -- DJ live sync & inbox controls ---------------------------------------
+    def _sync_member_now(self, guild_id: str, user_id: str, user_name: str) -> bool:
+        """Immediately check a member's Discord Spotify activity when sync turns on."""
+        if self.client is None or not guild_id or not user_id:
+            return False
+        try:
+            guild = self.client.get_guild(int(guild_id))
+            member = guild.get_member(int(user_id)) if guild is not None else None
+        except Exception:  # noqa: BLE001
+            return False
+        if member is None:
+            return False
+        spot = dj.extract_discord_spotify(member)
+        if not spot:
+            return False
+        session = self._sessions.get(str(guild_id))
+        if session is None or session.dj is None:
+            return False
+        try:
+            session.dj.on_now_playing(
+                spot["title"], spot["artist"], album=spot.get("album", ""),
+                position_s=spot.get("position_s", 0.0),
+                duration_s=spot.get("duration_s", 0.0),
+                playing=True, user_id=str(user_id), user_name=user_name,
+                source="discord",
+            )
+            return True
+        except Exception as exc:  # noqa: BLE001
+            self.log(event="dj_sync_error", guild=guild_id, error=str(exc)[:180])
+            return False
+
+    async def on_presence_update(self, before, after) -> None:
+        """Follow a synced member's live Discord Spotify activity."""
+        guild = getattr(after, "guild", None)
+        if guild is None or getattr(after, "bot", False):
+            return
+        guild_id = str(guild.id)
+        session = self._sessions.get(guild_id)
+        if session is None or session.dj is None or not session.dj.sync.enabled:
+            return
+        uid = str(getattr(after, "id", "") or "")
+        if session.dj.sync.user_id and uid != session.dj.sync.user_id:
+            return
+        spot = dj.extract_discord_spotify(after)
+        if spot is None:
+            # Stopped listening to Spotify -> pause if we were synced to Discord
+            if session.dj.sync.source == "discord" and session.dj.playing:
+                session.dj.pause()
+            return
+        uname = str(getattr(after, "display_name", "") or getattr(after, "name", "") or uid)
+        self._offload(
+            self._apply_now_playing_safe, session.dj, spot["title"], spot["artist"],
+            spot.get("album", ""), spot.get("position_s", 0.0),
+            spot.get("duration_s", 0.0), True, uid, uname, "discord", False,
+        )
+
+    def _apply_now_playing_safe(self, deck: dj.DJDeck, title: str, artist: str,
+                                album: str, position_s: float, duration_s: float,
+                                playing: bool, user_id: str, user_name: str,
+                                source: str, auto_enable: bool) -> None:
+        try:
+            deck.on_now_playing(
+                title, artist, album=album, position_s=position_s,
+                duration_s=duration_s, playing=playing, user_id=user_id,
+                user_name=user_name, source=source, auto_enable=auto_enable,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.log(event="dj_sync_error", guild=deck.guild_id,
+                     title=title[:80], error=str(exc)[:180])
+
+    def _pick_dj_session(self, guild_id: str = "") -> "_Session":
+        if guild_id:
+            return self._session_for(guild_id)
+        # Prefer a session that already has sync enabled, else the first live session.
+        for s in self._sessions.values():
+            if s.dj is not None and s.dj.sync.enabled:
+                return s
+        if self._sessions:
+            return next(iter(self._sessions.values()))
+        raise RuntimeError("not in any voice channel")
+
+    def dj_now_playing(self, body: dict) -> dict:
+        """Inbox endpoint ``POST /voice/now-playing`` for desktop SMTC / external sync."""
+        session = self._pick_dj_session(str(body.get("guild_id") or ""))
+        deck = session.ensure_dj()
+        title = str(body.get("title") or "").strip()
+        artist = str(body.get("artist") or "").strip()
+        album = str(body.get("album") or "").strip()
+        position_s = float(body.get("position_s") or 0.0)
+        duration_s = float(body.get("duration_s") or 0.0)
+        playing = bool(body.get("playing", True))
+        user_id = str(body.get("user_id") or "")
+        user_name = str(body.get("user_name") or "host")
+        source = str(body.get("source") or "desktop")
+        auto_enable = bool(body.get("auto_enable", True))
+        # Run synchronously when pausing/unchanged; offload lookup so bridge never times out.
+        key = dj.track_key(title, artist)
+        same_playing = (
+            deck.sync.enabled and playing and key and key == deck.sync.last_key
+            and deck.current is not None
+        )
+        if not playing or same_playing:
+            return deck.on_now_playing(
+                title, artist, album=album, position_s=position_s,
+                duration_s=duration_s, playing=playing, user_id=user_id,
+                user_name=user_name, source=source, auto_enable=auto_enable,
+            )
+        self._offload(
+            self._apply_now_playing_safe, deck, title, artist, album,
+            position_s, duration_s, playing, user_id, user_name, source, auto_enable,
+        )
+        return {"action": "syncing", "guild_id": session.guild_id,
+                "title": title, "artist": artist}
+
+    def dj_control(self, body: dict) -> dict:
+        """Inbox endpoint ``POST /voice/dj`` for programmatic DJ control."""
+        session = self._pick_dj_session(str(body.get("guild_id") or ""))
+        deck = session.ensure_dj()
+        action = str(body.get("action") or "status").strip().lower()
+        if action in ("play", "queue"):
+            query = str(body.get("song") or body.get("query") or "").strip()
+            if not query:
+                raise ValueError("song or query required")
+            track, started = deck.request(
+                query,
+                user_name=str(body.get("user_name") or "host"),
+                user_id=str(body.get("user_id") or ""),
+                play_now=(action == "play" and bool(body.get("now", False))),
+                start_at_s=float(body.get("start_at_s") or 0.0),
+                announce=bool(body.get("announce", True)),
+            )
+            return {"started": started, "track": track.to_dict(paused=deck.paused)}
+        if action == "skip":
+            nxt = deck.skip()
+            return {"next": nxt.to_dict() if nxt else None}
+        if action == "pause":
+            return {"paused": deck.pause()}
+        if action == "resume":
+            return {"resumed": deck.resume()}
+        if action == "stop":
+            deck.stop()
+            return {"stopped": True}
+        if action == "volume":
+            return {"volume_pct": deck.set_volume(int(body.get("level", 45)))}
+        if action == "sync":
+            on = bool(body.get("enabled", True))
+            if on:
+                st = deck.enable_sync(
+                    user_id=str(body.get("user_id") or ""),
+                    user_name=str(body.get("user_name") or ""),
+                    source=str(body.get("source") or "desktop"),
+                )
+            else:
+                st = deck.disable_sync()
+            return {"sync": st.to_dict()}
+        if action == "mode":
+            return {"dj_mode": deck.set_dj_mode(bool(body.get("enabled", True)))}
+        if action == "clear":
+            return {"cleared": deck.clear_queue()}
+        if action == "status":
+            return deck.status()
+        raise ValueError("unknown dj action: " + action)
+
+    def dj_status(self) -> dict:
+        out = {}
+        for guild_id, session in self._sessions.items():
+            out[guild_id] = session.dj.status() if session.dj is not None else {
+                "guild_id": guild_id, "channel_id": session.channel_id,
+                "playing": False, "queue_len": 0, "sync": {"enabled": False},
+            }
+        return {"guilds": out}
 
     async def join_from_interaction(self, guild_id: str, user_id: str,
                                     channel_id: str = "") -> None:
@@ -3483,8 +4090,56 @@ class DiscordVoice:
     def _decode(self, audio: bytes, audio_format: str = "") -> bytes:
         return decode_to_pcm48k(audio, audio_format)
 
+    def _active_mixer(self, guild_id: str) -> Optional[dj.AudioMixer]:
+        session = self._sessions.get(str(guild_id))
+        deck = getattr(session, "dj", None) if session is not None else None
+        return deck.mixer if deck is not None else None
+
+    def _attach_mixer(self, guild_id: str, mixer: dj.AudioMixer) -> bool:
+        """Attach the real-time AudioMixer to the guild's voice client."""
+        if self.client is None:
+            return False
+        fut = asyncio.run_coroutine_threadsafe(
+            self._start_mixer(guild_id, mixer), self.client.loop)
+        return bool(fut.result(timeout=10))
+
+    async def _start_mixer(self, guild_id: str, mixer: dj.AudioMixer) -> bool:
+        import discord
+        guild = self.client.get_guild(int(guild_id))
+        vc = getattr(guild, "voice_client", None)
+        if vc is None:
+            return False
+
+        class _MixerAudioSource(discord.AudioSource):
+            def __init__(self, inner: dj.AudioMixer) -> None:
+                self._inner = inner
+
+            def read(self) -> bytes:
+                return self._inner.read()
+
+            def is_opus(self) -> bool:
+                return self._inner.is_opus()
+
+            def cleanup(self) -> None:
+                self._inner.cleanup()
+
+        if vc.is_playing():
+            vc.stop()
+        vc.play(_MixerAudioSource(mixer), application="audio")
+        session = self._sessions.get(str(guild_id))
+        if session is not None:
+            session._play_down_at = None            # noqa: SLF001 - the socket works
+        return True
+
     def _clip_start(self, guild_id: str, pcm: bytes, after) -> None:
         """Put one clip on the wire (worker thread); ``after`` fires when it ends."""
+        mixer = self._active_mixer(guild_id)
+        if mixer is not None:
+            mixer.play_speech(pcm, after)
+            avatar = getattr(self, "avatar", None)
+            if avatar is not None and avatar.configured:
+                avatar.speak(downmix_resample(pcm))
+            return
         if self.client is None:
             raise RuntimeError("voice is not attached to a client")
         fut = asyncio.run_coroutine_threadsafe(
@@ -3510,7 +4165,11 @@ class DiscordVoice:
             session._play_down_at = None            # noqa: SLF001 - the socket works
 
     def _clip_stop(self, guild_id: str) -> None:
-        """``vc.stop()`` from any thread (barge-in)."""
+        """``vc.stop()`` from any thread (barge-in). Leaves DJ music playing."""
+        mixer = self._active_mixer(guild_id)
+        if mixer is not None:
+            mixer.stop_speech()
+            return
         client = self.client
         if client is None:
             return
@@ -3525,6 +4184,12 @@ class DiscordVoice:
 
     async def _play_pcm(self, guild_id: str, pcm: bytes) -> None:
         import discord
+        mixer = self._active_mixer(guild_id)
+        if mixer is not None:
+            mixer.play_speech(pcm)
+            if self.avatar is not None and self.avatar.configured:
+                self.avatar.speak(downmix_resample(pcm))
+            return
         guild = self.client.get_guild(int(guild_id))
         vc = getattr(guild, "voice_client", None)
         if vc is None:
@@ -3704,7 +4369,8 @@ class DiscordVoice:
                              "auto": self.auto(guild_id),
                              "notes": notes is not None,
                              "notes_lines": len(notes.lines) if notes is not None else 0,
-                             "notes_paused": bool(notes is not None and notes.paused)}
+                             "notes_paused": bool(notes is not None and notes.paused),
+                             "dj": session.dj.status() if session.dj is not None else None}
         return {"enabled": True, "since": self._started_at, "guilds": out,
                 "inbound": dict(_INBOUND_STATS),
                 "avatar": self.avatar.status() if self.avatar is not None else None,

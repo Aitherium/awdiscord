@@ -152,8 +152,11 @@ def test_message_content_intent_is_opt_in(monkeypatch):
     assert intents.message_content is True
 
 
-def _role(bot_id=None):
-    return SimpleNamespace(tags=SimpleNamespace(bot_id=bot_id) if bot_id is not None else None)
+def _role(bot_id=None, role_id=None):
+    return SimpleNamespace(
+        id=role_id,
+        tags=SimpleNamespace(bot_id=bot_id) if bot_id is not None else None,
+    )
 
 
 def test_a_mention_of_the_bots_own_managed_role_counts_as_a_mention():
@@ -162,6 +165,27 @@ def test_a_mention_of_the_bots_own_managed_role_counts_as_a_mention():
     by_own_role = SimpleNamespace(mentions=[], role_mentions=[_role(bot_id=1470)])
     assert mentions_bot(by_user, me)
     assert mentions_bot(by_own_role, me)
+
+
+def test_unmentionable_managed_role_in_raw_content_counts_as_a_mention():
+    """Regular members without MENTION_EVERYONE get empty role_mentions from Discord."""
+    me = SimpleNamespace(id=1470273764708057120)
+    guild = SimpleNamespace(roles=[
+        _role(bot_id=1470273764708057120, role_id=1568496000929234977),
+        _role(bot_id=99, role_id=222222),
+        _role(role_id=333333),
+    ])
+    msg = SimpleNamespace(
+        mentions=[],
+        role_mentions=[],
+        content="<@&1568496000929234977> what is zero-authy and how do I run it?",
+        guild=guild,
+    )
+    assert mentions_bot(msg, me)
+    other_bot = SimpleNamespace(mentions=[], role_mentions=[], content="<@&222222> hi", guild=guild)
+    other_role = SimpleNamespace(mentions=[], role_mentions=[], content="<@&333333> hi", guild=guild)
+    assert not mentions_bot(other_bot, me)
+    assert not mentions_bot(other_role, me)
 
 
 def test_another_role_or_another_bots_role_is_not_a_mention():

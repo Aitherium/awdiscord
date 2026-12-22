@@ -64,6 +64,7 @@ MAP_ENV = "AWDISCORD_FILM_MAP"
 TIMEOUT_S = 45.0
 ORIGIN_HEADER = "X-Aither-Origin"
 ACTIONS = ("approve", "reject", "revise", "answer")
+CHUNK_VERDICTS = ("bad", "good")
 REQUIRED = ("tenant", "instance", "url", "project", "members")
 
 #: Cards posted by one ``film_questions`` call: a channel is never flooded.
@@ -905,6 +906,158 @@ def film_preview(step: int = 0, caller: dict | None = None, **_extra: Any) -> st
     return f"Step {n} preview is ready on the film desk." + (f" {b.desk_url}" if b.desk_url else "")
 
 
+# --------------------------------------------------------------------------- chunks
+# The owner reviews in CHUNKS: he marks BAD time ranges inside a step with a direction, and
+# everything he does not mention is GOOD by default. These tools read that state, record his
+# verdict and answer the questions a BAD chunk raises. They never render: the preview render
+# spends the GPU and is an admin's (the instance refuses it from a chat tool), so the desk does
+# it -- the tool says exactly which steps owe one.
+
+def _span(row: dict) -> str:
+    try:
+        a, b = float(row.get("t0")), float(row.get("t1"))
+    except (TypeError, ValueError):
+        return "?"
+    return f"{a:g}-{b:g} s"
+
+
+def summarize_chunks(view: dict) -> str:
+    """The chunked review state in a chat message: per step, the BAD/good ranges and their
+    directions, the open questions, and the steps a preview render still owes."""
+    pkg = view.get("package") if isinstance(view.get("package"), dict) else {}
+    script = pkg.get("script") if isinstance(pkg.get("script"), dict) else {}
+    counts = view.get("counts") if isinstance(view.get("counts"), dict) else {}
+    head = f"Film: {view.get('project') or '?'}"
+    if script.get("version"):
+        head += f" · script v{str(script['version']).lstrip('vV')}"
+    lines = [head]
+    changed = view.get("package_changed")
+    if isinstance(changed, dict) and changed:
+        was = str(changed.get("from_version") or "?").lstrip("vV")
+        now = str(changed.get("to_version") or "?").lstrip("vV")
+        lines.append(f"NOTE: the script changed (v{was} -> v{now}); earlier verdicts are kept "
+                     "but were made against the previous edition.")
+    lines.append(
+        f"{int(counts.get('bad') or 0)} BAD range(s), "
+        f"{int(counts.get('good') or 0)} explicitly good, "
+        f"{int(counts.get('unstated') or 0)} GOOD by default, "
+        f"{int(counts.get('questions_open') or 0)} open question(s).")
+    steps = view.get("steps") if isinstance(view.get("steps"), list) else []
+    for s in steps[:20]:
+        bits = []
+        for c in s.get("chunks") or []:
+            if c.get("verdict") == "bad":
+                bits.append(f"BAD {_span(c)} — {c.get('direction') or 'no direction given'}")
+            elif c.get("verdict") == "good":
+                bits.append(f"good {_span(c)}")
+        render = s.get("render") if isinstance(s.get("render"), dict) else {}
+        tail = f" · preview render {render.get('state')}" if render.get("state") else ""
+        lines.append(f"Step {s.get('step')} ({s.get('duration')} s): "
+                     + ("; ".join(bits) if bits else "all GOOD by default") + tail)
+    qs = view.get("questions") if isinstance(view.get("questions"), list) else []
+    if qs:
+        lines.append(f"Open questions ({len(qs)}) — answer with film_chunk_answer:")
+        for q in qs[:5]:
+            opts = " | ".join(f"{i}. {o}" for i, o in enumerate(q.get("options") or [], 1))
+            lines.append(f"[{q.get('id')}] step {q.get('step')} {_span(q)}: "
+                         f"{q.get('question')}  {opts}")
+    owed = view.get("affected_steps") or []
+    if owed:
+        lines.append("Steps owing a preview render: " + ", ".join(map(str, owed))
+                     + " — a signed-in admin runs it from the film desk.")
+    return "\n".join(lines)[:1800]
+
+
+def film_chunks(step: int = 0, caller: dict | None = None, **_extra: Any) -> str:
+    b = binding_for(caller)
+    if b is None:
+        return _refused(caller)
+    try:
+        n = int(step or 0)
+    except (TypeError, ValueError):
+        n = 0
+    try:
+        out = call(b, "film_chunks", {"step": n})
+    except FilmError as exc:
+        return f"I could not read the chunked review state: {exc}."
+    return summarize_chunks(out)
+
+
+def film_chunk_verdict(step: int = 0, t0: float = 0.0, t1: float = 0.0,
+                       verdict: str = "bad", direction: str = "", reference: str = "",
+                       caller: dict | None = None, **_extra: Any) -> str:
+    """Mark ONE time range inside ONE step: bad (with the owner's direction) or good."""
+    b = binding_for(caller)
+    if b is None:
+        return _refused(caller)
+    try:
+        n = int(step or 0)
+        a, z = float(t0), float(t1)
+    except (TypeError, ValueError):
+        return "Give me the step number and the range in seconds (t0, t1). Nothing changed."
+    v = str(verdict or "").strip().lower()
+    if n < 1 or z <= a:
+        return "Give me the step number and a range where t1 is after t0. Nothing changed."
+    if v not in CHUNK_VERDICTS:
+        return "Say whether that range is bad or good. Nothing changed."
+    if v == "bad" and not str(direction or "").strip():
+        return ("A bad range needs the direction in the owner's words — what is wrong there? "
+                "Nothing changed.")
+    try:
+        out = call(b, "film_chunk_verdict",
+                   {"step": n, "t0": a, "t1": z, "verdict": v,
+                    "direction": " ".join(str(direction or "").split())[:1000],
+                    "reference": str(reference or "").strip()[:500]},
+                   by=_who(caller))
+    except FilmError as exc:
+        if exc.status in (401, 403):
+            return (f"I cannot record that from here: {exc.detail or exc}" + _desk(b)
+                    + " Nothing changed.")
+        return f"I could not record that verdict: {exc}. Nothing changed."
+    span = f"{a:g}-{z:g} s"
+    if v == "good":
+        return f"Recorded GOOD on step {n}, {span}; its questions are withdrawn."
+    lines = [f"Recorded BAD on step {n}, {span}."]
+    questions = out.get("questions") if isinstance(out.get("questions"), list) else []
+    if questions:
+        lines.append("I need to know (answer one at a time with film_chunk_answer, "
+                     "question id + an option number or your own words):")
+        for q in questions[:4]:
+            opts = " | ".join(f"{i}. {o}" for i, o in enumerate(q.get("options") or [], 1))
+            lines.append(f"[{q.get('id')}] {q.get('question')}  {opts}")
+    owed = out.get("affected_steps") or []
+    if owed:
+        lines.append("Steps owing a preview render: " + ", ".join(map(str, owed))
+                     + " — a signed-in admin runs it from the film desk." + _desk(b))
+    return "\n".join(lines)[:1800]
+
+
+def film_chunk_answer(question: str = "", choice: str = "", caller: dict | None = None,
+                      **_extra: Any) -> str:
+    b = binding_for(caller)
+    if b is None:
+        return _refused(caller)
+    qid = str(question or "").strip()
+    text = str(choice or "").strip()
+    if not qid or not text:
+        return ("Give me the question id and the answer (an option number or the owner's own "
+                "words). Nothing changed.")
+    try:
+        out = call(b, "film_chunk_answer", {"question": qid, "choice": text[:500]},
+                   by=_who(caller))
+    except FilmError as exc:
+        if exc.status in (401, 403):
+            return f"I cannot record that from here: {exc.detail or exc}" + _desk(b)
+        return f"I could not record that answer: {exc}. Nothing changed."
+    edit = out.get("edit") if isinstance(out.get("edit"), dict) else None
+    left = int(out.get("open") or 0)
+    if edit:
+        return (f"Answer recorded and that chunk is fully specified: {edit.get('summary')}. "
+                "The step owes a preview render — a signed-in admin runs it from the film "
+                "desk." + _desk(b))
+    return f"Answer recorded. {left} question(s) left on that chunk."
+
+
 def _tool(name: str, description: str, fn, parameters: dict) -> Tool:
     t = Tool(name, description, fn, parameters, wants_caller=True)
     t.offered = offered
@@ -958,11 +1111,52 @@ TOOLS = [
     _tool("film_preview",
           "Check one step's preview cut and say where to watch it.",
           film_preview, {"type": "object", "properties": {"step": _int}, "required": ["step"]}),
+    _tool("film_chunks",
+          "Read the film's CHUNKED review state: each step's time ranges (3 s by default), which "
+          "are marked BAD (with the owner's direction), which are GOOD by default, the open "
+          "questions and which steps owe a preview render. Call it before asking anything about "
+          "the picture and whenever someone asks what is marked or what is left. A range nobody "
+          "mentioned is GOOD: never ask about it.",
+          film_chunks,
+          {"type": "object", "properties": {
+              "step": {"type": "integer", "minimum": 0,
+                       "description": "0 = every step; N = one step"}}}),
+    _tool("film_chunk_verdict",
+          "Mark ONE time range inside ONE step of the film when the owner says a bit of it is "
+          "wrong ('from 3 to 6 seconds the canopy floats', 'the first 3 seconds are too dark'): "
+          "verdict bad with his direction verbatim (and a reference id when he names one), or "
+          "good to withdraw an earlier BAD. Only the marked range changes; everything he did not "
+          "mention stays GOOD by default. After a BAD verdict the tool returns the questions the "
+          "renderer needs answered — ask them with film_chunk_answer.",
+          film_chunk_verdict,
+          {"type": "object", "properties": {
+              "step": _int,
+              "t0": {"type": "number", "minimum": 0,
+                     "description": "range start in seconds inside the step"},
+              "t1": {"type": "number", "minimum": 0,
+                     "description": "range end in seconds inside the step"},
+              "verdict": {"type": "string", "enum": list(CHUNK_VERDICTS)},
+              "direction": {"type": "string",
+                            "description": "what is wrong, in the owner's own words"},
+              "reference": {"type": "string",
+                            "description": "a reference id or description the owner named"}},
+           "required": ["step", "t0", "t1", "verdict"]}),
+    _tool("film_chunk_answer",
+          "Answer ONE question a BAD chunk raised (question id from film_chunk_verdict or "
+          "film_chunks; the choice is an option number or the owner's own words). The last "
+          "answer turns the answers into a scene edit and the step owes a preview render, which "
+          "a signed-in admin runs from the film desk.",
+          film_chunk_answer,
+          {"type": "object", "properties": {
+              "question": {"type": "string", "description": "question id, e.g. q4-1a2b3c4d-change"},
+              "choice": {"type": "string",
+                         "description": "an option number (1-6) or the owner's own words"}},
+           "required": ["question", "choice"]}),
 ]
 
 PLUGIN = Plugin(
     name="film",
-    version="0.2.0",
+    version="0.3.0",
     description="A customer steers their own construction film from its mapped channel",
     default_enabled=True,
     # No persona text: it would reach every channel. The tools exist only where a

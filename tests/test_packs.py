@@ -151,3 +151,31 @@ def test_github_errors_reach_the_user_not_a_crash(monkeypatch):
     disp.host.store.set("g", "github", "board", {"owner": "o", "project": 1})
     out = disp.handle(_it("gh", "board")).deferred()["content"]
     assert "no GitHub token" in out
+
+
+def test_discord_plugin_with_pack_yaml_and_reexport_is_not_misclassified_as_toolpack(
+    tmp_path, monkeypatch
+):
+    """First-party aitherium_* packs ship pack.yaml alongside __init__.py -> from .plugin import PLUGIN.
+
+    They must load as real Discord plugins (never hijacked by toolpack_plugin or blocked on PyYAML).
+    """
+    pdir = tmp_path / "plugins"
+    pkg = pdir / "aitherium_connect_fake"
+    pkg.mkdir(parents=True)
+    (pkg / "pack.yaml").write_text("id: aitherium-connect-fake\nversion: 0.1.0\n", encoding="utf-8")
+    (pkg / "__init__.py").write_text("from .plugin import PLUGIN  # noqa: F401\n", encoding="utf-8")
+    (pkg / "plugin.py").write_text(
+        "from awdiscord.plugins import Command, Plugin\n"
+        "PLUGIN = Plugin(name='connect-fake', version='0.1.0', description='test', "
+        "commands=[Command('connectfake', 'test', lambda ctx: ctx.reply('ok'))])\n",
+        encoding="utf-8",
+    )
+    assert packs._declares_discord_plugin(pkg) is True
+    assert packs.is_toolpack(pkg) is False
+
+    monkeypatch.setenv("AWDISCORD_PLUGIN_DIRS", str(pdir))
+    host = build_host(GuildStore(":memory:"), agent=EchoAgent())
+    assert "connect-fake" in host.plugins
+    assert not any("aitherium_connect_fake" in k for k in host.errors)
+

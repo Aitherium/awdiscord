@@ -96,7 +96,108 @@ MANAGE_GUILD = 1 << 5
 ADMINISTRATOR = 1 << 3
 
 _TYPES = {"sub": 1, "group": 2, "string": 3, "integer": 4, "boolean": 5, "user": 6,
-          "channel": 7, "role": 8, "number": 10}
+          "channel": 7, "role": 8, "number": 10, "attachment": 11}
+
+#: Universal plugin commands that stay in Discord's global scope (works in DMs
+#: and unserved servers); all other plugin commands are synced per-guild only
+#: where their plugin is enabled.
+GLOBAL_PLUGIN_COMMANDS: frozenset[str] = frozenset({"plugins", "aitherium", "link", "hub"})
+
+#: Declarative subcommand-group consolidation for multi-command plugins.
+#: Keeps top-level `/` clean (~1 command per plugin instead of 3-13) while
+#: preserving every underlying handler and keeping muscle-memory commands
+#: (``/flag``, ``/poll``, ``/link``) at top level.
+PLUGIN_COMMAND_GROUPS: dict[str, dict[str, Any]] = {
+    "aitherium-agents": {
+        "name": "agent",
+        "description": "Fleet agents and swarms",
+        "rename": {"agents": "list", "agent": "ask", "agent-home": "home"},
+    },
+    "aitherium-sentry": {
+        "name": "mod",
+        "description": "Community moderation, karma, and preferences",
+        "keep": ("flag",),
+    },
+    "arena": {
+        "name": "arena",
+        "description": "Agent Arena battles and credits",
+    },
+    "bounties": {
+        "name": "bounties",
+        "description": "Contribution bounties and leaderboard",
+    },
+    "brain": {
+        "name": "brain",
+        "description": "Shared server memory, drafts, and digests",
+    },
+    "channel-watch": {
+        "name": "watch",
+        "description": "Channel watch digests and pulse deck",
+    },
+    "collab": {
+        "name": "collab",
+        "description": "Issue discovery and work claiming",
+    },
+    "collective": {
+        "name": "collective",
+        "description": "Collective identity, orders, and squires",
+        "keep": ("link",),
+        "rename": {"order": "my-order"},
+    },
+    "collective-profile": {
+        "name": "profile",
+        "description": "Member profiles, Info Cards, roles, and directory",
+        "keep": ("card", "people"),
+    },
+    "collective-work": {
+        "name": "work",
+        "description": "Projects, tasks, roadmaps, and ideas",
+    },
+    "community": {
+        "name": "community",
+        "description": "Server FAQ, rules, and redaction",
+        "keep": ("poll",),
+    },
+    "copilot": {
+        "name": "copilot",
+        "description": "Operator copilot, cockpit, and deals",
+    },
+    "creator": {
+        "name": "creator",
+        "description": "Creator studio connections, jobs, and stickers",
+    },
+    "hub": {
+        "name": "hub",
+        "description": "Operator daily hub (alerts, signups, issues, reports)",
+    },
+    "join": {
+        "name": "member",
+        "description": "Membership ladder, verification, and council",
+    },
+    "mesh": {
+        "name": "mesh",
+        "description": "AitherMesh network and nodes",
+    },
+    "spaces": {
+        "name": "space",
+        "description": "Personal Spaces, search, and WeSyn",
+    },
+    "supporters": {
+        "name": "supporter",
+        "description": "Supporter perks and Aitherium packs",
+        "rename": {"aitherium-pack": "pack"},
+    },
+    "tabletop": {
+        "name": "table",
+        "description": "Tabletop RPG sessions, rolls, and NPCs",
+    },
+}
+
+
+def _cmd_depth(cmd: "Command") -> int:
+    if not cmd.subcommands:
+        return 0
+    return 1 + max(_cmd_depth(s) for s in cmd.subcommands)
 
 
 @dataclass
@@ -402,6 +503,16 @@ class Ctx:
     def opt(self, name: str, default: Any = None) -> Any:
         return self.options.get(name, default)
 
+    def attachment(self, name: str) -> dict | None:
+        """The signed Discord attachment dict for an ``attachment`` option, or None."""
+        file_id = str(self.options.get(name) or "").strip()
+        if not file_id:
+            return None
+        resolved = (self.interaction.get("data") or {}).get("resolved") or {}
+        files = resolved.get("attachments") or {}
+        att = files.get(file_id)
+        return att if isinstance(att, dict) else None
+
     @property
     def target_message(self) -> dict:
         """The message a message context-menu command was used on, as Discord sent it.
@@ -693,6 +804,9 @@ class PluginHost:
         self._by_command: dict[str, Plugin] = {}
         self._joined: dict[str, list[Plugin]] = {}   # shared group -> later joiners
         self._replaced: dict[str, str] = {}     # replaced plugin -> the one that replaced it
+        #: Optional callback ``fn(guild_id)`` invoked after ``set_enabled`` mutates
+        #: a server's plugin state so the gateway can re-sync guild slash commands.
+        self.on_plugins_changed: Callable[[str], Any] | None = None
         self.desk = None        # the bot's ApprovalDesk, set by the Dispatcher when present
         self.rest = None        # the bot's Rest client, set by the gateway Bot when present
         for p in plugins or []:
@@ -781,28 +895,158 @@ class PluginHost:
                 f"plugin {plugin.name!r}: /{cmd.name} {clash[0]} is taken by {holder}")
         return True
 
-    def command_defs(self) -> list[dict]:
-        """Every plugin command. Registered globally; enablement is checked per server."""
-        out = []
+    def _grouped_plugin_commands(self, plugin: Plugin) -> tuple[list[Command], dict[tuple[str, str], tuple[Command, str | None]]]:
+        """Return ``(commands, routes)`` for ``plugin`` with multi-command grouping applied.
+
+        ``routes`` maps ``(top_name, first_sub) -> (orig_cmd, direct_sub)`` where
+        ``direct_sub`` is set when ``orig_cmd``'s own subcommands were merged directly
+        into the top group (e.g. ``/brain ask`` stays ``/brain ask`` while
+        ``/remember`` becomes ``/brain remember``).
+        """
+        spec = PLUGIN_COMMAND_GROUPS.get(plugin.name)
+        if not spec:
+            return list(plugin.commands), {}
+        gname = str(spec["name"])
+        gdesc = str(spec.get("description") or plugin.description or gname)[:100]
+        keep = set(spec.get("keep") or ())
+        rename = dict(spec.get("rename") or {})
+        standalone: list[Command] = []
+        children: list[Command] = []
+        routes: dict[tuple[str, str], tuple[Command, str | None]] = {}
+        used_child_names: set[str] = set()
+
+        # Pass 1: if the plugin already defines a depth-1 command matching gname,
+        # merge its subcommands directly as Level-2 children so we never create
+        # redundant `/brain brain ask`.
+        for c in plugin.commands:
+            if c.message or c.shared or c.name in keep or _cmd_depth(c) >= 2:
+                standalone.append(c)
+                continue
+            if c.name == gname and c.subcommands and _cmd_depth(c) == 1:
+                for s in c.subcommands:
+                    if len(children) < 25 and s.name not in used_child_names:
+                        children.append(s)
+                        used_child_names.add(s.name)
+                        routes[(gname, s.name)] = (c, s.name)
+                    else:
+                        standalone.append(c)
+                        break
+
+        # Pass 2: fold remaining depth 0/1 commands into the group.
+        for c in plugin.commands:
+            if c.message or c.shared or c.name in keep or _cmd_depth(c) >= 2:
+                continue
+            if c.name == gname and c.subcommands and _cmd_depth(c) == 1:
+                continue
+            child_name = rename.get(c.name, c.name)
+            if len(children) >= 25 or child_name in used_child_names:
+                standalone.append(c)
+                continue
+            child = Command(
+                name=child_name,
+                description=c.description,
+                handler=c.handler,
+                options=list(c.options),
+                subcommands=list(c.subcommands),
+                admin=c.admin,
+                dm=c.dm,
+            )
+            children.append(child)
+            used_child_names.add(child_name)
+            routes[(gname, child_name)] = (c, None)
+
+        if not children:
+            return standalone, routes
+
+        # Group inherits admin=True only when EVERY child requires admin, and dm=True
+        # when EVERY child allows DMs.
+        group_admin = all(ch.admin for ch in children)
+        group_dm = all(ch.dm for ch in children)
+        group_cmd = Command(
+            name=gname,
+            description=gdesc,
+            subcommands=children,
+            admin=group_admin,
+            dm=group_dm,
+        )
+        return [group_cmd] + standalone, routes
+
+    def _resolve_grouped(self, name: str, sub: str | None) -> tuple[Plugin, Command, str | None] | None:
+        """Resolve a grouped slash command invocation back to ``(plugin, orig_cmd, sub)``."""
+        first, _, rest = (sub or "").partition(" ")
+        if not first:
+            return None
         for p in self.plugins.values():
-            for c in p.commands:
-                if self._by_command.get(c.name) is not p:
+            spec = PLUGIN_COMMAND_GROUPS.get(p.name)
+            if not spec or spec["name"] != name:
+                continue
+            _, routes = self._grouped_plugin_commands(p)
+            hit = routes.get((name, first))
+            if hit is not None:
+                orig_cmd, direct_sub = hit
+                if direct_sub is not None:
+                    return p, orig_cmd, direct_sub
+                return p, orig_cmd, (rest or None)
+        return None
+
+    def command_defs(self, *, guild: str | None = None, grouped: bool = False,
+                     exclude_names: set[str] | None = None,
+                     global_only: bool = False) -> list[dict]:
+        """Plugin slash-command definitions.
+
+        - Default (``guild=None, grouped=False, global_only=False``): every plugin
+          command ungrouped (backward-compatible for library callers and tests).
+        - ``global_only=True``: only ``always_on`` plugins and commands in
+          ``GLOBAL_PLUGIN_COMMANDS`` (grouped when ``grouped=True``).
+        - ``guild=<id>, grouped=True``: only plugins currently enabled in ``guild``,
+          consolidated via ``PLUGIN_COMMAND_GROUPS``, with ``shared=True`` groups
+          filtered to enabled contributors only.
+        """
+        skip = set(exclude_names or ())
+        out: list[dict] = []
+        emitted_shared: set[str] = set()
+
+        for p in self.plugins.values():
+            if guild is not None and not self.enabled(guild, p.name):
+                continue
+            cmds = self._grouped_plugin_commands(p)[0] if grouped else list(p.commands)
+            for c in cmds:
+                if c.name in skip:
+                    continue
+                if global_only and not (p.always_on or c.name in GLOBAL_PLUGIN_COMMANDS):
+                    continue
+                if c.name in self._joined or c.shared:
+                    if c.name in emitted_shared:
+                        continue
+                    members = [
+                        (mp, mc) for mp, mc in self._group_members(c.name)
+                        if guild is None or self.enabled(guild, mp.name)
+                    ]
+                    if not members:
+                        continue
+                    emitted_shared.add(c.name)
+                    body = members[0][1].to_discord()
+                    for _, extra in members[1:]:
+                        body["options"] = (body.get("options") or []) + [
+                            _sub_def(s) for s in extra.subcommands]
+                        if extra.dm:
+                            body["contexts"] = [0, 1]
+                        if not (extra.admin or all(s.admin for s in extra.subcommands)):
+                            body.pop("default_member_permissions", None)
+                    out.append(body)
+                    continue
+                if not grouped and self._by_command.get(c.name) is not p:
                     continue            # a joiner: folded into the owner's definition
-                body = c.to_discord()
-                for _, extra in self._group_members(c.name)[1:]:
-                    body["options"] = (body.get("options") or []) + [
-                        _sub_def(s) for s in extra.subcommands]
-                    if extra.dm:
-                        body["contexts"] = [0, 1]
-                    # one member-usable subcommand keeps the group visible; each
-                    # admin subcommand is still refused at run time
-                    if not (extra.admin or all(s.admin for s in extra.subcommands)):
-                        body.pop("default_member_permissions", None)
-                out.append(body)
+                out.append(c.to_discord())
         return out
 
     def owns(self, command: str) -> bool:
-        return command in self._by_command
+        if command in self._by_command:
+            return True
+        return any(
+            PLUGIN_COMMAND_GROUPS.get(name, {}).get("name") == command
+            for name in self.plugins
+        )
 
     # -- per-server enablement ----------------------------------------------------
     def enabled(self, guild: str | None, name: str) -> bool:
@@ -837,6 +1081,12 @@ class PluginHost:
         if p.always_on and not on:
             raise PluginError(f"{name} cannot be turned off")
         self.store.set_plugin_state(guild, name, on)
+        cb = getattr(self, "on_plugins_changed", None)
+        if callable(cb):
+            try:
+                cb(str(guild))
+            except Exception as exc:  # noqa: BLE001 - sync failure never blocks /plugins
+                log.warning("on_plugins_changed failed for %s: %s", guild, type(exc).__name__)
 
     def active(self, guild: str | None) -> list[Plugin]:
         return [p for p in self.plugins.values() if self.enabled(guild, p.name)]
@@ -907,17 +1157,21 @@ class PluginHost:
         from awdiscord.dispatch import Dispatcher
         data = interaction.get("data") or {}
         name = data.get("name", "")
-        plugin = self._by_command.get(name)
-        if plugin is None:
-            return None
         options, sub = _flatten(data.get("options") or [])
-        cmd = next(c for c in plugin.commands if c.name == name)
-        if name in self._joined:        # a shared group: the subcommand picks the plugin
-            first = (sub or "").partition(" ")[0]
-            for p, c in self._group_members(name):
-                if any(s.name == first for s in c.subcommands):
-                    plugin, cmd = p, c
-                    break
+        grouped_hit = self._resolve_grouped(name, sub)
+        if grouped_hit is not None:
+            plugin, cmd, sub = grouped_hit
+        else:
+            plugin = self._by_command.get(name)
+            if plugin is None:
+                return None
+            cmd = next(c for c in plugin.commands if c.name == name)
+            if name in self._joined:        # a shared group: the subcommand picks the plugin
+                first = (sub or "").partition(" ")[0]
+                for p, c in self._group_members(name):
+                    if any(s.name == first for s in c.subcommands):
+                        plugin, cmd = p, c
+                        break
         guild = interaction.get("guild_id")
         if not self.enabled(guild, plugin.name):
             tier = _tier_of(plugin)
@@ -1328,7 +1582,7 @@ def discover(include_builtin: bool = True) -> tuple[list[Plugin], dict[str, str]
     except Exception as exc:  # pragma: no cover - metadata itself broken
         errors["entry-points"] = str(exc)
 
-    from awdiscord.packs import agent_pack_plugin, is_agent_pack
+    from awdiscord.packs import agent_pack_plugin, is_agent_pack, is_toolpack, toolpack_plugin
     for d in plugin_dirs():
         if not d.is_dir():
             continue
@@ -1338,6 +1592,14 @@ def discover(include_builtin: bool = True) -> tuple[list[Plugin], dict[str, str]
             if is_agent_pack(path):
                 try:
                     p = agent_pack_plugin(path)
+                    p.source = str(path)
+                    keep(p)
+                except Exception as exc:
+                    errors[str(path)] = f"{type(exc).__name__}: {exc}"
+                continue
+            if is_toolpack(path):
+                try:
+                    p = toolpack_plugin(path)
                     p.source = str(path)
                     keep(p)
                 except Exception as exc:

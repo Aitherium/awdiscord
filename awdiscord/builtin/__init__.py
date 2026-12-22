@@ -18,4 +18,5 @@ BUILTIN_MODULES = (
     "awdiscord.builtin.hearing",
     "awdiscord.builtin.wrapup",
     "awdiscord.builtin.notepad",
+    "awdiscord.builtin.guild_info",
 )

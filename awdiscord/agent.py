@@ -8,10 +8,14 @@ a plain function for everything else.
 """
 from __future__ import annotations
 
+import base64
 import contextlib
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import ssl
 import threading
 import time
@@ -19,7 +23,7 @@ import urllib.error
 import urllib.request
 import uuid
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 from urllib.parse import urlsplit
 
 from .factfloor import EVIDENCE_TOOLS, FIRST_PARTY_TOOL
@@ -37,12 +41,14 @@ class AgentTimeoutError(AgentError):
     """
 
 
-def _http_error(who: str, code: int) -> AgentError:
+def _http_error(who: str, code: int, body: str = "") -> AgentError:
     """An AgentError carrying the HTTP status, so a caller can act on 401/403/429.
 
     The message is unchanged; ``status`` is an extra attribute rather than part
     of the text because a brain resolver needs to tell a revoked key from a
-    spent quota without parsing prose.
+    spent quota without parsing prose. ``body`` holds a short slice of the
+    server's error body for internal recovery (e.g. context-length retries) and
+    is never shown raw to a Discord member.
     """
     # A member reads this text. A 5xx after every retry means the model is restarting
     # or overloaded, so say that in words, never as a bare status code (2026-11-11:
@@ -52,7 +58,124 @@ def _http_error(who: str, code: int) -> AgentError:
     else:
         exc = AgentError(f"{who} answered HTTP {code}")
     exc.status = code
+    exc.body = (body or "")[:2000]
     return exc
+
+
+_CONTEXT_OVERFLOW_MARKERS = (
+    "exceed_context_size",
+    "exceeds the available context",
+    "maximum context length",
+    "context_length_exceeded",
+    "context length",
+    "too many tokens",
+    "n_ctx",
+)
+_N_CTX_RE = re.compile(r'"n_ctx"\s*:\s*(\d+)')
+MAX_CONTEXT_RETRIES = 3
+
+
+def _msg_text_len(msg: dict) -> int:
+    c = msg.get("content")
+    if isinstance(c, str):
+        return len(c)
+    if isinstance(c, list):
+        return sum(len(str(p.get("text") or "")) for p in c if isinstance(p, dict))
+    return 0
+
+
+def _messages_char_len(messages: list[dict]) -> int:
+    return sum(_msg_text_len(m) for m in messages)
+
+
+def _is_context_overflow(exc: AgentError, messages: list[dict]) -> bool:
+    if getattr(exc, "status", None) != 400:
+        return False
+    body = str(getattr(exc, "body", "") or "").lower()
+    if any(m in body for m in _CONTEXT_OVERFLOW_MARKERS):
+        return True
+    # Some proxies strip the 400 error body; if the prompt itself is large,
+    # treat a bare 400 as a likely context-size rejection and shrink once.
+    return (not body) and _messages_char_len(messages) > 20_000
+
+
+def _clip_tail(text: str, budget: int) -> str:
+    """Keep the tail of ``text`` (where the newest messages & actual question sit)."""
+    if len(text) <= budget:
+        return text
+    if budget <= 120:
+        return text[-budget:]
+    marker = "[... earlier messages trimmed to fit model context ...]\n"
+    keep = max(0, budget - len(marker))
+    tail = text[-keep:]
+    nl = tail.find("\n")
+    if 0 < nl < len(tail) // 3:
+        tail = tail[nl + 1:]
+    return marker + tail
+
+
+def _clip_middle(text: str, budget: int) -> str:
+    """Keep head (persona) + tail (ground rules) of a long system prompt."""
+    if len(text) <= budget:
+        return text
+    if budget <= 200:
+        return text[:budget]
+    marker = "\n[... context trimmed to fit model window ...]\n"
+    avail = max(0, budget - len(marker))
+    head = int(avail * 0.55)
+    tail = avail - head
+    return text[:head].rstrip() + marker + text[-tail:].lstrip()
+
+
+def _shrink_messages(messages: list[dict], target_chars: int) -> list[dict]:
+    """Return a copy of ``messages`` shrunk to approximately ``target_chars``.
+
+    Preserves the system message and the final user turn (keeping the tail of the
+    final user turn where the actual question sits after conversation history),
+    dropping older history turns first and trimming oversized tool/context blocks.
+    """
+    if not messages:
+        return []
+    out = [dict(m) for m in messages]
+    # 1. Cap oversized tool results first.
+    for m in out:
+        if m.get("role") == "tool" and isinstance(m.get("content"), str) and len(m["content"]) > 1600:
+            m["content"] = m["content"][:1600] + "\n[... truncated ...]"
+    if _messages_char_len(out) <= target_chars:
+        return out
+    # 2. Drop oldest middle history messages (keep index 0 system and last message).
+    while len(out) > 2 and _messages_char_len(out) > target_chars:
+        drop_idx = 1 if out[0].get("role") == "system" else 0
+        if drop_idx >= len(out) - 1:
+            break
+        # If dropping an assistant message with tool_calls, drop its paired tool results too.
+        dropped = out.pop(drop_idx)
+        if dropped.get("tool_calls"):
+            while drop_idx < len(out) - 1 and out[drop_idx].get("role") == "tool":
+                out.pop(drop_idx)
+    if _messages_char_len(out) <= target_chars:
+        return out
+    # 3. Trim the oldest lines of the last user message (keep the actual question at the end).
+    sys_idx = 0 if out[0].get("role") == "system" else None
+    sys_budget = int(target_chars * 0.45) if sys_idx is not None else 0
+    if sys_idx is not None and isinstance(out[sys_idx].get("content"), str):
+        if len(out[sys_idx]["content"]) > sys_budget:
+            out[sys_idx]["content"] = _clip_middle(out[sys_idx]["content"], sys_budget)
+    user_budget = max(2000, target_chars - _messages_char_len(out[:-1]))
+    last = out[-1]
+    c = last.get("content")
+    if isinstance(c, str) and len(c) > user_budget:
+        last["content"] = _clip_tail(c, user_budget)
+    elif isinstance(c, list):
+        new_parts = []
+        for p in c:
+            if isinstance(p, dict) and p.get("type") == "text":
+                t = str(p.get("text") or "")
+                new_parts.append({**p, "text": _clip_tail(t, user_budget)})
+            else:
+                new_parts.append(p)
+        last["content"] = new_parts
+    return out
 
 
 class StreamFallbackError(Exception):
@@ -179,7 +302,12 @@ def urlopen_json(req, *, timeout: float, context, who: str,
         except urllib.error.HTTPError as exc:
             if exc.code in RETRY_STATUS and not last:
                 continue
-            raise _http_error(who, exc.code) from exc
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", "replace")[:2000]
+            except Exception:  # noqa: BLE001
+                pass
+            raise _http_error(who, exc.code, body=err_body) from exc
         except TimeoutError as exc:
             raise AgentTimeoutError(f"{who} is taking longer than expected") from exc
         except (urllib.error.URLError, OSError) as exc:
@@ -242,6 +370,8 @@ _DSML_PARAM = re.compile(
     re.S)
 _XML_PARAM = re.compile(r'<parameter\s+name="([^"]+)"([^>]*)>(.*?)</parameter>', re.S)
 _TOOL_CALL_JSON = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+_QWEN_XML_FUNC = re.compile(r"<function=([^>\s]+)\s*>(.*?)</function>", re.S)
+_QWEN_XML_PARAM = re.compile(r"<parameter=([^>\s]+)\s*>(.*?)</parameter>", re.S)
 # DSML wrapper names seen in the wild: ``calls`` (2026-10-31) and
 # ``function_calls`` (#16680, bonsai-27b-dgx); ``tool_calls`` for symmetry.
 _DSML_CALLS = r"(?:function_|tool_)?calls"
@@ -254,6 +384,8 @@ _MARKUP_STRIP = (
     re.compile(r"<(?:function_calls|invoke\s)[^>]*>.*$", re.S),
     re.compile(r"<tool_call>.*?</tool_call>", re.S),
     re.compile(r"<tool_call>.*$", re.S),
+    re.compile(r"<function=[^>\s]+\s*>.*?</function>", re.S),
+    re.compile(r"<function=[^>\s]+\s*>.*$", re.S),
 )
 
 
@@ -261,7 +393,7 @@ def has_tool_markup(text: str) -> bool:
     """True when ``text`` carries tool-call markup in a dialect this brick knows."""
     t = str(text or "")
     return (("DSML" in t and "<" in t) or "<invoke " in t or "<function_calls>" in t
-            or "<tool_call>" in t)
+            or "<tool_call>" in t or "<function=" in t)
 
 
 def strip_tool_markup(text: str) -> str:
@@ -303,6 +435,18 @@ def parse_tool_markup(text: str, known: set[str] | None = None) -> list[dict]:
             args = obj.get("arguments") or obj.get("parameters") or {}
             calls.append({"name": str(obj["name"]),
                           "args": args if isinstance(args, dict) else {}})
+    for m in _QWEN_XML_FUNC.finditer(t):
+        args = {}
+        for pm in _QWEN_XML_PARAM.finditer(m.group(2)):
+            raw = pm.group(2).strip()
+            val: object = raw
+            if raw and (raw[0] in "[{\"" or raw in ("true", "false", "null") or raw.lstrip("-").isdigit()):
+                try:
+                    val = json.loads(raw)
+                except ValueError:
+                    val = raw
+            args[pm.group(1).strip()] = val
+        calls.append({"name": m.group(1).strip(), "args": args})
     out = []
     for i, c in enumerate(calls):
         if known is not None and c["name"] not in known:
@@ -365,13 +509,77 @@ def _args_summary(args: object, limit: int = 160) -> str:
     return text if len(text) <= limit else text[:limit] + "..."
 
 
+_MAX_REASONING_CHARS = 2000
+_THINK_EXTRACT_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+
+
+def _result_preview(result: object, limit: int = 120) -> str:
+    """Compact single-line preview of a successful tool result for trace cards."""
+    text = " ".join(str(result or "").split())
+    if not text:
+        return ""
+    return text if len(text) <= limit else text[: max(0, limit - 1)].rstrip() + "…"
+
+
+_CONTEXT_FENCE_LEAK_RE = re.compile(
+    r"\s*\[\s*(?:end\s+of\s+context|conversation\s+context)\b[^\]\n]{0,60}\]\s*",
+    re.IGNORECASE,
+)
+_PILLAR_TAG_LINE_RE = re.compile(
+    r"^\s*\[(?:INTENT|CONTEXT|PLAN\+PREDICT|ORCHESTRATE|CREATE|PRISM|LEARN)\]\s*",
+    re.IGNORECASE,
+)
+_PILLAR_BLOCK_START_RE = re.compile(
+    r"(?:^|\n)\s*\[INTENT\]\s+",
+    re.IGNORECASE,
+)
+
+
+def _has_repetition_loop(text: str) -> bool:
+    """True when >=3 identical non-trivial lines repeat in ``text``."""
+    counts: dict[str, int] = {}
+    for raw in str(text or "").splitlines():
+        norm = re.sub(r"\s+", " ", raw).strip().lower()
+        if len(norm) < 20:
+            continue
+        counts[norm] = counts.get(norm, 0) + 1
+        if counts[norm] >= 3:
+            return True
+    return False
+
+
+def _strip_repetition_and_leaks(text: str) -> str:
+    """Remove leaked context fences, internal Six-Pillars reasoning blocks, and line loops."""
+    t = _CONTEXT_FENCE_LEAK_RE.sub("\n", str(text or "")).strip()
+    if _PILLAR_BLOCK_START_RE.search(t) and re.search(
+        r"\[(?:CONTEXT|PLAN\+PREDICT|ORCHESTRATE|CREATE)\]", t, re.IGNORECASE
+    ):
+        m = _PILLAR_BLOCK_START_RE.search(t)
+        if m and m.start() >= 20:
+            t = t[:m.start()].strip()
+        else:
+            kept = [ln for ln in t.splitlines() if not _PILLAR_TAG_LINE_RE.match(ln)]
+            t = "\n".join(kept).strip()
+    seen: dict[str, int] = {}
+    out_lines: list[str] = []
+    for raw in t.splitlines():
+        norm = re.sub(r"\s+", " ", raw).strip().lower()
+        if len(norm) >= 20:
+            seen[norm] = seen.get(norm, 0) + 1
+            if seen[norm] >= 3:
+                break
+        out_lines.append(raw)
+    return "\n".join(out_lines).strip()
+
+
 def clean_answer(text: object, who: str = "the agent") -> str:
-    """The user-visible answer, or AgentError: never markup, never empty."""
+    """The user-visible answer, or AgentError: never markup, never leaked fences/loops, never empty."""
     t = str(text or "").strip()
     if has_tool_markup(t):
         t = strip_tool_markup(t)
         if not t:
             raise AgentError(f"{who} tried to call a tool instead of answering")
+    t = _strip_repetition_and_leaks(t)
     if not t:
         raise AgentError(f"{who} returned an empty answer")
     return t
@@ -402,6 +610,10 @@ GROUND_RULES = (
     "- Never invent specifics (versions, release notes, branches, PRs, plans, "
     "steps you took). If it is not in this conversation or a tool result, say "
     "you don't know.\n"
+    "- Casual banter, jokes, idioms, and wordplay (like \"commit sudoku\" or "
+    "movie quotes) are conversation, not coding or git tasks: respond naturally "
+    "in character without calling tools, inventing staged files or commits, or "
+    "reciting your internal tool list.\n"
     "- Never mark a check as passed (a tick, \"verified\", \"correct\") unless you "
     "did that check step by step in this answer. A check you skipped or could not "
     "finish is reported as not done. If a famous problem has no solution, say so "
@@ -467,11 +679,16 @@ EXPECTED_MODELS_ENV = "AWDISCORD_EXPECTED_MODELS"
 #: by the owner 2026-11-22, so it can be spelled whole. The value is what the gateway
 #: keys on, so it stays identical at runtime.
 _BONSAI_ALIAS = "aither-bonsai"
-DEFAULT_EXPECTED_MODELS = "bonsai2-27b,bonsai2-27b-5090," + _BONSAI_ALIAS
+DEFAULT_EXPECTED_MODELS = (
+    "bonsai2-27b,bonsai2-27b-5090,bonsai2.5-27b,bonsai2.5-27b-5090,"
+    "aitherzeal-35b,aitherzeal-35b-5090,aitherzeal-35b-v2,aitherzeal-35b-v2-256e,"
+    "aither-zeal-27b-5090," + _BONSAI_ALIAS
+)
 
 
 def with_standin_label(answer: object, route: dict | None,
-                       expected: str | None = None) -> object:
+                       expected: str | None = None,
+                       configured: set[str] | None = None) -> object:
     """``answer`` plus "-# big model busy, answered by <model>" when ``route`` says a
     model outside the expected set served it. Never changes a non-string answer."""
     if not isinstance(answer, str) or not answer.strip():
@@ -482,6 +699,8 @@ def with_standin_label(answer: object, route: dict | None,
     raw = expected if expected is not None else (
         os.getenv(EXPECTED_MODELS_ENV) or DEFAULT_EXPECTED_MODELS)
     wanted = {m.strip() for m in raw.split(",") if m.strip()}
+    if configured:
+        wanted |= {m.strip() for m in configured if m and m.strip()}
     # A substitution the scheduler itself reports ("asked for X, answered by Y") is the
     # whole reason this label exists. The allowlist alone missed it whenever the
     # substitute sat inside the usual set, so a 27B answering every turn for
@@ -518,7 +737,10 @@ AGENT_SOURCE = "chat:awdiscord"
 #: (comma list; ``all`` = every tool, ``none`` = no tools).
 STREAM_TOOLS = ("web_search", "fetch_url", "first_party_lookup", "our_docs",
                 "company_brain_search", "server_faq", "news_headlines",
-                "upcoming_events", "whats_active", "ask_fleet")
+                "upcoming_events", "whats_active", "guild_info", "ask_fleet",
+                "escalate_to_agent", "copilot_fusion", "hermes_delegate")
+#: Priorities that earn awzeal/MicroScheduler interactive slot preemption (Rank 0/1).
+_INTERACTIVE_PRIORITIES = frozenset({"critical", "realtime", "interactive", "high", "user"})
 #: Values of AWDISCORD_AGENT_PRIORITY that mean "send no priority at all" (a strict
 #: OpenAI-compatible backend that rejects an unknown ``metadata`` field).
 _PRIORITY_OFF = ("off", "none", "0", "false", "no")
@@ -536,6 +758,280 @@ def stream_tools(tools) -> list:
     return [t for t in tools if str(getattr(t, "name", "")).lower() in names]
 
 
+def _prompt_tokens(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9]+", str(text or "").lower()) if len(w) >= 3}
+
+
+def select_turn_tools(tools, prompt: str) -> list:
+    """When ``AWDISCORD_LEAN_TOOLS=1``, trim the 69-tool (~9k token) catalogue down to
+    core lookup/fleet tools plus any tool whose name/description matches the prompt.
+    Unset (default) preserves every offered tool verbatim.
+    """
+    tools = list(tools or [])
+    if len(tools) <= 12:
+        return tools
+    if (os.getenv("AWDISCORD_LEAN_TOOLS") or "").strip().lower() not in ("1", "true", "yes", "on"):
+        return tools
+    core = set(STREAM_TOOLS)
+    words = _prompt_tokens(prompt)
+    picked = []
+    for t in tools:
+        name = str(getattr(t, "name", "")).lower()
+        if name in core:
+            picked.append(t)
+            continue
+        if not words:
+            continue
+        name_words = {w for w in re.findall(r"[a-z0-9]+", name) if len(w) >= 3}
+        desc_words = _prompt_tokens(str(getattr(t, "description", "")))
+        if (name_words & words) or len(desc_words & words) >= 2:
+            picked.append(t)
+    return picked
+
+
+_EPHEMERAL_CAP_SECRET: bytes | None = None
+_CAP_PREFIX = "cap1."
+CAPABILITY_TOKEN_TTL_S = 300
+
+
+def _capability_secret() -> bytes:
+    """Resolve the HMAC signing key for turn-scoped capability tokens.
+
+    Prefers AWDISCORD_CAPABILITY_SECRET, then AWDISCORD_APPROVAL_SECRET /
+    AWDISCORD_CLAIM_KEY; falls back to a process-local 32-byte CSPRNG secret.
+    """
+    global _EPHEMERAL_CAP_SECRET
+    for key in ("AWDISCORD_CAPABILITY_SECRET", "AWDISCORD_APPROVAL_SECRET", "AWDISCORD_CLAIM_KEY"):
+        val = (os.getenv(key) or "").strip()
+        if val:
+            return val.encode("utf-8")
+    if _EPHEMERAL_CAP_SECRET is None:
+        _EPHEMERAL_CAP_SECRET = secrets.token_bytes(32)
+    return _EPHEMERAL_CAP_SECRET
+
+
+def sign_capability_token(*, turn_id: str, user: str, tool_name: str,
+                          ttl_s: int = CAPABILITY_TOKEN_TTL_S,
+                          now: float | None = None) -> str:
+    """Mint a short-lived HMAC-SHA256 capability token bound to (turn_id, user, tool_name)."""
+    ts = time.time() if now is None else float(now)
+    payload = {
+        "t": str(turn_id or ""),
+        "u": str(user or ""),
+        "n": str(tool_name or ""),
+        "e": int(ts) + max(1, int(ttl_s)),
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    sig = hmac.new(_capability_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{_CAP_PREFIX}{b64}.{sig}"
+
+
+def verify_capability_token(token: str, *, turn_id: str, user: str, tool_name: str,
+                            now: float | None = None) -> tuple[bool, str]:
+    """Fail-closed verification of a turn-scoped HMAC-SHA256 capability token."""
+    tok = str(token or "").strip()
+    if not tok.startswith(_CAP_PREFIX):
+        return False, "invalid capability token prefix"
+    rest = tok[len(_CAP_PREFIX):]
+    b64, sep, sig = rest.partition(".")
+    if not sep or not b64 or not sig:
+        return False, "malformed capability token"
+    expected_sig = hmac.new(_capability_secret(), b64.encode("ascii"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected_sig):
+        return False, "invalid capability token signature"
+    try:
+        pad = "=" * (-len(b64) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64 + pad).decode("utf-8"))
+    except Exception:
+        return False, "unreadable capability token payload"
+    if not isinstance(payload, dict):
+        return False, "invalid capability token payload"
+    ts = time.time() if now is None else float(now)
+    if int(payload.get("e") or 0) <= int(ts):
+        return False, "capability token expired"
+    if str(payload.get("t") or "") != str(turn_id or ""):
+        return False, "capability token turn mismatch"
+    if str(payload.get("u") or "") != str(user or ""):
+        return False, "capability token caller mismatch"
+    if str(payload.get("n") or "") != str(tool_name or ""):
+        return False, "capability token tool mismatch"
+    return True, ""
+
+
+class _MetaTool:
+    """Lightweight tool wrapper matching awdiscord.plugins.Tool's schema()/run() contract."""
+
+    def __init__(self, name: str, description: str, parameters: dict,
+                 fn: Callable[[dict], str], secret_args: tuple[str, ...] = ()):
+        self.name = name
+        self.description = description
+        self.parameters = parameters
+        self._fn = fn
+        self.secret_args = secret_args
+
+    def schema(self) -> dict:
+        return {
+            "type": "function",
+            "function": {
+                "name": self.name,
+                "description": self.description[:1000],
+                "parameters": self.parameters,
+            },
+        }
+
+    def run(self, args: dict) -> str:
+        given = args
+        clean = dict(args or {})
+        if self.secret_args and isinstance(given, dict):
+            for k in self.secret_args:
+                if k in given:
+                    given[k] = "<REDACTED>"
+        return str(self._fn(clean))
+
+
+def make_tool_search_pair(all_tools: list, offered_by_name: dict, *,
+                          turn_id: str, user: str) -> tuple[_MetaTool, _MetaTool]:
+    """Create progressive-discovery (`tool_search`) + HMAC-gated (`tool_invoke`) meta-tools.
+
+    `all_tools` MUST already be RBAC/channel-filtered for the caller; `tool_search` only
+    indexes those authorized tools and mints turn-scoped HMAC-SHA256 `cap_token`s for hits.
+    """
+    all_by_name = {t.name: t for t in (all_tools or [])}
+
+    def _run_search(args: dict) -> str:
+        query = str(args.get("query") or "").strip()
+        try:
+            limit = max(1, min(15, int(args.get("limit") or 8)))
+        except (TypeError, ValueError):
+            limit = 8
+        q_tokens = _prompt_tokens(query)
+        scored: list[tuple[int, str, Any]] = []
+        for t in all_by_name.values():
+            name = str(getattr(t, "name", ""))
+            desc = str(getattr(t, "description", ""))
+            params = getattr(t, "parameters", {}) or {}
+            prop_keys = " ".join(str(k) for k in (params.get("properties") or {}).keys())
+            if not q_tokens:
+                score = 1 if name not in offered_by_name else 0
+            else:
+                name_l = name.lower()
+                name_words = _prompt_tokens(name)
+                desc_words = _prompt_tokens(desc)
+                param_words = _prompt_tokens(prop_keys)
+                score = (
+                    6 * len(name_words & q_tokens)
+                    + 3 * sum(1 for w in q_tokens if w in name_l)
+                    + 2 * len(desc_words & q_tokens)
+                    + len(param_words & q_tokens)
+                )
+            if score > 0:
+                scored.append((score, name, t))
+        scored.sort(key=lambda item: (-item[0], item[1]))
+        hits = []
+        for _, name, t in scored[:limit]:
+            offered_by_name[name] = t
+            cap_tok = sign_capability_token(turn_id=turn_id, user=user, tool_name=name)
+            hits.append({
+                "name": name,
+                "description": str(getattr(t, "description", ""))[:260],
+                "parameters": getattr(t, "parameters", {}) or {"type": "object", "properties": {}},
+                "cap_token": cap_tok,
+            })
+        return json.dumps({
+            "query": query,
+            "total_authorized_tools": len(all_by_name),
+            "matches": hits,
+            "hint": "Call tool_invoke(tool_name, cap_token, arguments) or call the matched tool directly.",
+        })
+
+    def _run_invoke(args: dict) -> str:
+        tname = str(args.get("tool_name") or "").strip()
+        cap_tok = str(args.get("cap_token") or "").strip()
+        targs = args.get("arguments")
+        if targs is None:
+            targs = {}
+        if not isinstance(targs, dict):
+            return "tool error: arguments must be a JSON object"
+        ok, reason = verify_capability_token(cap_tok, turn_id=turn_id, user=user, tool_name=tname)
+        if not ok:
+            return f"capability denied: {reason}"
+        target = all_by_name.get(tname)
+        if target is None:
+            return f"capability denied: tool {tname!r} is not authorized on this turn"
+        return target.run(targs)
+
+    search_tool = _MetaTool(
+        name="tool_search",
+        description=(
+            "Search all authorized tools available on this turn (GitHub, fleet, CRM, zeroauthy, "
+            "web, docs, plugins) by keyword. Returns schemas and HMAC-signed cap_tokens for tool_invoke."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Keywords describing the needed capability (e.g. 'github issue', 'zeroauthy', 'salescompel', 'fetch url')."},
+                "limit": {"type": "integer", "description": "Max tools to return (1-15, default 8)."},
+            },
+            "required": ["query"],
+        },
+        fn=_run_search,
+    )
+    invoke_tool = _MetaTool(
+        name="tool_invoke",
+        description=(
+            "Invoke an authorized tool discovered via tool_search using its HMAC-signed cap_token."
+        ),
+        parameters={
+            "type": "object",
+            "properties": {
+                "tool_name": {"type": "string", "description": "Exact tool name returned by tool_search."},
+                "cap_token": {"type": "string", "description": "HMAC-signed capability token returned by tool_search for this tool."},
+                "arguments": {"type": "object", "description": "JSON object of arguments matching the tool's parameter schema."},
+            },
+            "required": ["tool_name", "cap_token"],
+        },
+        fn=_run_invoke,
+        secret_args=("cap_token",),
+    )
+    return search_tool, invoke_tool
+
+
+def _effort_for_reasoning_budget(budget: int) -> int:
+    """Map a token budget to MicroScheduler's ThinkGate L1-L10 effort ladder.
+
+    MicroScheduler's ``effort_think_budget`` only forwards per-request
+    ``reasoning_budget`` to ``llamacpp_awzeal35b`` / ``llamacpp_pool`` when
+    ``metadata.effort`` is populated; otherwise thinking runs unbounded.
+    Ladder: {1:128, 2:256, 3:512, 4:1024, 5:2048, 6:4096, 7:8192, 8:16384, 9:24576, 10:32768}.
+    """
+    ladder = (
+        (128, 1), (256, 2), (512, 3), (1024, 4), (2048, 5),
+        (4096, 6), (8192, 7), (16384, 8), (24576, 9),
+    )
+    for cap, effort in ladder:
+        if budget <= cap:
+            return effort
+    return 10
+
+
+def env_reasoning_budget(stream: bool = False) -> int | None:
+    """Optional ``AWDISCORD_REASONING_BUDGET`` (or ``AWDISCORD_STREAM_REASONING_BUDGET``)
+    integer token cap for thinking models like Qwen3.5 / Bonsai 2.5. ``None`` = unset."""
+    keys = ("AWDISCORD_STREAM_REASONING_BUDGET", "AWDISCORD_REASONING_BUDGET") if stream else ("AWDISCORD_REASONING_BUDGET",)
+    for k in keys:
+        raw = (os.getenv(k) or "").strip()
+        if not raw:
+            continue
+        try:
+            val = int(raw)
+        except ValueError:
+            continue
+        if val >= 0:
+            return val
+    return None
+
+
 def env_agent_model(prefix: str = "AWDISCORD_") -> str:
     """``{prefix}AGENT_MODEL``, else DEFAULT_AGENT_MODEL."""
     return (os.getenv(prefix + "AGENT_MODEL") or "").strip() or DEFAULT_AGENT_MODEL
@@ -549,14 +1045,49 @@ def env_agent_priority(prefix: str = "AWDISCORD_") -> str | None:
     return raw or DEFAULT_AGENT_PRIORITY
 
 
+#: Default max_tokens for Discord turns (3072 >= MicroScheduler THINKING_FLOOR so
+#: thinking-capable models are never forced into think=False by a low token cap).
+DEFAULT_MAX_TOKENS = 3072
+
+
+def default_sampling_params(model: str) -> dict[str, float]:
+    """Per-model-family sampling defaults when the caller did not explicitly set them.
+
+    - ``aitherzeal*`` / ``qwen*`` / ``bonsai*``: ``temperature=0.25, presence_penalty=1.0``
+    - ``aitherapex*`` / ``deepseek*``: ``temperature=0.6, presence_penalty=0.0``
+      (never apply ``presence_penalty=1.0`` to DeepSeek/Apex).
+    - Other models: ``{}`` (leave backend defaults untouched).
+    """
+    m = str(model or "").strip().lower()
+    base = m.rsplit("/", 1)[-1]
+    if base.startswith(("aitherzeal", "aither-zeal", "qwen", "bonsai", "aither-bonsai")):
+        return {"temperature": 0.25, "presence_penalty": 1.0}
+    if base.startswith(("aitherapex", "aither-apex", "deepseek")):
+        return {"temperature": 0.6, "presence_penalty": 0.0}
+    return {}
+
+
+def env_optional_float(name: str) -> float | None:
+    """An optional float from ``name``; unset or unparseable returns ``None``."""
+    raw = (os.getenv(name) or "").strip()
+    if not raw:
+        return None
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
 class OpenAICompatAgent:
     sees_images = True          # images go to ``vision_models``
     def __init__(self, base_url: str, model: str = "default", api_key: str | None = None,
                  personas: dict[str, str] | None = None, default_persona: str | None = None,
-                 timeout: float = 120.0, max_tokens: int = 900, ca_bundle: str | None = None,
-                 vision_models: list[str] | None = None, priority: str | None = None,
-                 tool_model: str | None = None, transport=None,
-                 extra_headers: dict[str, str] | None = None):
+                 timeout: float = 120.0, max_tokens: int = DEFAULT_MAX_TOKENS,
+                 ca_bundle: str | None = None, vision_models: list[str] | None = None,
+                 priority: str | None = None, tool_model: str | None = None,
+                 transport=None, extra_headers: dict[str, str] | None = None,
+                 temperature: float | None = None,
+                 presence_penalty: float | None = None):
         self.base_url = base_url.rstrip("/")
         # A turn that offers tools goes to `tool_model` when set: a chat model
         # served through a fallback that drops `tools` never calls one (measured
@@ -590,10 +1121,16 @@ class OpenAICompatAgent:
         self.vision_timeout = min(timeout, env_timeout("AWDISCORD_VISION_TIMEOUT",
                                                        VISION_TIMEOUT_S))
         self._max_tokens = max_tokens
+        self._temperature = temperature
+        self._presence_penalty = presence_penalty
         self.last_finish = ""            # finish_reason of the last completion
-        # The tool calls of the last turn: [{"tool", "args", "ok", "error", "ms"}].
+        # The tool calls of the last turn: [{"tool", "args", "ok", "error", "ms", "preview"}].
         self.last_tools: list = []
         self.last_turn_id = ""
+        # Trace Card telemetry for the last turn (reasoning excerpt, token usage, elapsed ms).
+        self.last_reasoning: str = ""
+        self.last_usage: dict = {}
+        self.last_elapsed_ms: int = 0
         # What the search tools of the last turn returned, and what the fact floor
         # (awdiscord.factfloor) did with the answer built from it.
         self._evidence: list[str] = []
@@ -621,18 +1158,53 @@ class OpenAICompatAgent:
                    priority=env_agent_priority(prefix),
                    tool_model=os.getenv(prefix + "TOOL_MODEL") or None,
                    timeout=env_timeout(prefix + "AGENT_TIMEOUT", 120.0),
-                   max_tokens=env_max_tokens(prefix + "MAX_TOKENS", 900))
+                   max_tokens=env_max_tokens(prefix + "MAX_TOKENS", DEFAULT_MAX_TOKENS),
+                   temperature=env_optional_float(prefix + "TEMPERATURE"),
+                   presence_penalty=env_optional_float(prefix + "PRESENCE_PENALTY"))
 
     def _headers(self) -> dict:
         h = {"Content-Type": "application/json", **self.extra_headers}
         if self._key:
             h["Authorization"] = "Bearer " + self._key
+        if self._transport is None and self.priority in _INTERACTIVE_PRIORITIES:
+            xp = "critical" if self.priority in ("critical", "realtime") else "interactive"
+            h.setdefault("X-Priority", xp)
+            h.setdefault("X-Caller-Priority", "0")
+            h.setdefault("X-Caller-Source", AGENT_SOURCE)
         return h
+
+    def _apply_engine_hints(self, payload: dict, *, stream: bool = False) -> None:
+        """Attach priority, per-model-family sampling defaults, and optional
+        reasoning_budget for local/fleet backends (awzeal / MicroScheduler)."""
+        defaults = default_sampling_params(str(payload.get("model") or self.model or ""))
+        if self._temperature is not None:
+            payload.setdefault("temperature", self._temperature)
+        elif "temperature" in defaults:
+            payload.setdefault("temperature", defaults["temperature"])
+        if self._presence_penalty is not None:
+            payload.setdefault("presence_penalty", self._presence_penalty)
+        elif "presence_penalty" in defaults:
+            payload.setdefault("presence_penalty", defaults["presence_penalty"])
+        if self.priority:
+            payload["metadata"] = {"priority": self.priority, "source": AGENT_SOURCE}
+            if self._transport is None:
+                payload["priority"] = self.priority
+        if self._transport is None:
+            budget = env_reasoning_budget(stream=stream)
+            if budget is not None:
+                payload["reasoning_budget"] = budget
+                payload["reasoning_budget_tokens"] = budget
+                meta = payload.setdefault("metadata", {"source": AGENT_SOURCE})
+                if budget == 0:
+                    payload["chat_template_kwargs"] = {"enable_thinking": False}
+                    meta["enable_thinking"] = False
+                else:
+                    meta.setdefault("effort", _effort_for_reasoning_budget(budget))
 
     def ask(self, prompt: str, *, persona: str | None = None, user: str = "",
             context: str = "", tools: list | None = None,
             history: list | None = None, images: list[str] | None = None,
-            text_fallback: bool = True) -> str:
+            text_fallback: bool = True, max_tokens: int | None = None) -> str:
         """Answer, calling ``tools`` (awdiscord.plugins.Tool) when the model asks.
 
         Up to MAX_TOOL_ROUNDS rounds; a tool error goes back to the model as the
@@ -640,13 +1212,21 @@ class OpenAICompatAgent:
         ``history`` = earlier {"role", "content"} turns of this conversation.
         ``images`` = data: URLs; the turn then goes to ``vision_models``.
         A turn with ``tools`` (and no images) goes to ``tool_model`` when set.
+        ``max_tokens`` = optional per-turn adaptive output ceiling (Traffic Meter).
         """
-        if images:
-            return self._ask_with_images(prompt, persona, user, context, tools, history,
-                                         images, text_fallback)
-        model = self._turn_model(tools)
-        answer = self._ask(prompt, persona, user, context, tools, history, None, model)
-        return with_standin_label(answer, self.last_route)
+        prev_mt = getattr(_CALL, "max_tokens", None)
+        if max_tokens is not None and int(max_tokens) > 0:
+            _CALL.max_tokens = int(max_tokens)
+        try:
+            if images:
+                return self._ask_with_images(prompt, persona, user, context, tools, history,
+                                             images, text_fallback)
+            model = self._turn_model(tools)
+            answer = self._ask(prompt, persona, user, context, tools, history, None, model)
+            configured = {m for m in (self.model, self.tool_model) if m and m != "default"}
+            return with_standin_label(answer, self.last_route, configured=configured)
+        finally:
+            _CALL.max_tokens = prev_mt
 
     def _turn_model(self, tools) -> str:
         """The model for a text turn: the configured one, or ``busy_model`` when the
@@ -783,7 +1363,8 @@ class OpenAICompatAgent:
                              "show, as read by a vision model:]\n" + seen)
                 answer = self._ask(described, persona, user, context, tools, history,
                                    None, self.tool_model or self.model)
-                return with_standin_label(answer, self.last_route)
+                configured = {m for m in (self.model, self.tool_model) if m and m != "default"}
+                return with_standin_label(answer, self.last_route, configured=configured)
         else:
             for model in self._live_lanes():
                 try:
@@ -880,8 +1461,7 @@ class OpenAICompatAgent:
             payload["tools"] = [t.schema() for t in offered]
         if user:
             payload["user"] = user
-        if self.priority:
-            payload["metadata"] = {"priority": self.priority, "source": AGENT_SOURCE}
+        self._apply_engine_hints(payload, stream=True)
         req = urllib.request.Request(self.base_url + "/chat/completions",
                                      data=json.dumps(payload).encode(),
                                      headers=self._headers(), method="POST")
@@ -893,17 +1473,26 @@ class OpenAICompatAgent:
         cut = False
         held: list[str] = []
         text: list[str] = []
+        self.last_reasoning = ""
+        self.last_usage = {}
+        self.last_elapsed_ms = 0
+        _stream_started = time.monotonic()
         try:
             for event in _sse_events(resp):
                 if cancel is not None and cancel.is_set():
                     return
                 if event.get("model") or event.get("aither_route"):
                     self.last_route = served_route(model, event)
+                if isinstance(event.get("usage"), dict) and event["usage"]:
+                    self._accumulate_usage(event["usage"])
                 choices = event.get("choices") or []
                 if not choices or not isinstance(choices[0], dict):
                     continue
                 choice = choices[0]
                 delta = choice.get("delta") or {}
+                r_piece = delta.get("reasoning_content") or delta.get("reasoning") or ""
+                if r_piece:
+                    self._append_reasoning(str(r_piece), sep="")
                 if delta.get("tool_calls") or choice.get("finish_reason") == "tool_calls":
                     if yielded:
                         return
@@ -926,6 +1515,7 @@ class OpenAICompatAgent:
                 raise StreamFallbackError(f"stream failed: {type(exc).__name__}") from exc
             return
         finally:
+            self.last_elapsed_ms = int((time.monotonic() - _stream_started) * 1000)
             with contextlib.suppress(OSError):
                 resp.close()
         if held:
@@ -942,33 +1532,119 @@ class OpenAICompatAgent:
         if cut:
             yield CUT_OFF_NOTE
 
-    def model_line(self, model: str = "") -> str:
-        """What answers this turn, for the system prompt.
+    @classmethod
+    def _probe_live_runtime(cls) -> dict:
+        """Probe the live local inference/voice/affect stack (60s TTL, fail-soft)."""
+        import ssl as _ssl
+        import time as _time
+        import urllib.request as _ureq
 
-        Asked "what model are you?" the agent said "I don't have a specific model
-        name to share" (2026-11-11): the ground rules forbid inventing specifics and
-        nothing in the prompt named the model. This names only what the agent was
-        configured with and what the scheduler last reported serving (``last_route``).
-        """
+        cache = getattr(cls, "_runtime_probe_cache", None)
+        now = _time.monotonic()
+        if isinstance(cache, dict) and (now - float(cache.get("ts", 0.0))) < 60.0:
+            return cache.get("data") or {}
+
+        ctx = _ssl._create_unverified_context()
+
+        def _get_json(url: str, timeout: float = 1.2):
+            try:
+                with _ureq.urlopen(url, context=ctx, timeout=timeout) as r:
+                    if getattr(r, "status", 200) != 200:
+                        return None
+                    raw = r.read().decode("utf-8", "ignore").strip()
+                    if raw.startswith("{"):
+                        return json.loads(raw)
+                    return {"ok": True, "text": raw[:80]}
+            except Exception:
+                return None
+
+        def _gguf_name(props: dict | None) -> tuple[str, int]:
+            if not isinstance(props, dict):
+                return "", 0
+            mp = str(props.get("model_path") or "").strip()
+            base = os.path.basename(mp) if mp else ""
+            if base.endswith(".gguf"):
+                base = base[:-5]
+            n_ctx = int((props.get("default_generation_settings") or {}).get("n_ctx") or 0)
+            return base, n_ctx
+
+        bonsai_url = os.environ.get("AWDISCORD_BONSAI_PROPS_URL", "http://127.0.0.1:8090/props")
+        fast_url = os.environ.get("AWDISCORD_BONSAI4B_PROPS_URL", "http://127.0.0.1:8097/props")
+        spark_url = os.environ.get("AWDISCORD_SPARK_PROPS_URL", "")
+        kokoro_url = os.environ.get("AWDISCORD_KOKORO_HEALTH_URL", "http://127.0.0.1:8880/health")
+        whisper_url = os.environ.get("AWDISCORD_WHISPER_HEALTH_URL", "http://127.0.0.1:8000/health")
+        sense_base = os.environ.get("AITHER_SENSE_URL", "http://127.0.0.1:8096").rstrip("/")
+        sense_url = f"{sense_base}/health"
+
+        p_main, ctx_main = _gguf_name(_get_json(bonsai_url))
+        p_fast, ctx_fast = _gguf_name(_get_json(fast_url))
+        p_spark, ctx_spark = _gguf_name(_get_json(spark_url)) if spark_url else ("", 0)
+        kokoro = _get_json(kokoro_url)
+        whisper = _get_json(whisper_url)
+        sense = _get_json(sense_url)
+
+        data = {
+            "primary_gguf": p_main,
+            "primary_ctx": ctx_main,
+            "fast_gguf": p_fast,
+            "fast_ctx": ctx_fast,
+            "spark_gguf": f"{p_spark} (ctx {ctx_spark})" if p_spark and ctx_spark else (p_spark or "offline"),
+            "tts": (
+                "local:kokoro + local:piper (Discord voice)"
+                if kokoro
+                else "local:piper (Discord voice)"
+            ),
+            "stt": "local:whisper-ptt (faster-whisper CUDA)" if whisper else "offline",
+            "sense": "online" if sense else "offline",
+        }
+        cls._runtime_probe_cache = {"ts": now, "data": data}
+        return data
+
+    def model_line(self, model: str = "") -> str:
+        """What answers this turn, for the system prompt."""
         model = str(model or self.name or "").strip()
         if not model or model == "default":
             return ""
-        line = f"This turn is answered by the model `{model}`"
+        live = self._probe_live_runtime()
+        primary_gguf = str(live.get("primary_gguf") or "").strip()
+        primary_ctx = int(live.get("primary_ctx") or 0)
+        fast_gguf = str(live.get("fast_gguf") or "").strip()
+
+        line = f"This turn is answered by route alias `{model}`"
         served = str((self.last_route or {}).get("served_by") or "").strip()
         if served and served != model:
-            line += f" (the scheduler last served it as `{served}`)"
+            line += f" (scheduler served_by `{served}`)"
+        if primary_gguf and ("bonsai" in model.lower() or "bonsai" in served.lower()):
+            ctx_note = f", ctx {primary_ctx}" if primary_ctx else ""
+            line += f" — LIVE loaded GGUF weights: `{primary_gguf}`{ctx_note}"
         line += "."
         seers = [m for m in self.vision_models if m and m != model]
         if self.sees_images and seers:
             line += " Images are read by " + ", ".join(f"`{m}`" for m in seers) + "."
-        return (line + " When asked which model or AI you are, say this plainly; never "
-                "claim you have no model name or that it cannot be shared.")
+        stack_bits = []
+        if fast_gguf:
+            stack_bits.append(f"fast lane=`{fast_gguf}`")
+        if live.get("spark_gguf"):
+            stack_bits.append(f"DGX Spark=`{live['spark_gguf']}`")
+        if live.get("tts"):
+            stack_bits.append(f"TTS=`{live['tts']}`")
+        if live.get("stt"):
+            stack_bits.append(f"STT=`{live['stt']}`")
+        if live.get("sense"):
+            stack_bits.append(f"AitherSense=`{live['sense']}`")
+        if stack_bits:
+            line += " Live local stack right now: " + ", ".join(stack_bits) + "."
+        return (line + " When asked which model, brain, voice, or services you run on, "
+                "report ONLY these live-probed facts plainly (including the exact GGUF "
+                "version above). Never invent or recite stale services like Edge TTS, "
+                "en-US-AvaMultilingualNeural, gemma4, deepseek pool, DGX Spark, or "
+                "AitherSense unless listed as live above.")
 
     def _messages(self, prompt, persona, context, history, images, model: str = "") -> list:
         import datetime as _dt
         messages = []
         name = (persona or self.default_persona or "").lower()
-        system = self.personas.get(name) or ""
+        persona_block = self.personas.get(name) or ""
         # The fleet's mood rides WITH the persona (awdiscord.sense). The voice's prosody
         # and the desk avatar already follow AitherSense; this makes the WORDS follow the
         # same state. Local import: the package stays a leaf, and a host that has no
@@ -979,10 +1655,17 @@ class OpenAICompatAgent:
         except Exception:  # noqa: BLE001 - no mood is not an error
             mood = ""
         if mood:
-            system = (system + "\n\n" + mood).strip()
-        # `context` = what this server's plugins tell the agent (persona
-        # fragments, skill names); it rides after the persona, never instead.
+            persona_block = (persona_block + "\n\n" + mood).strip()
+        # Defensive boilerplate (GROUND_RULES, live model line, server context) comes
+        # FIRST; the persona/SOUL block sits LAST for highest recency weight so identity
+        # and anti-sycophancy are never buried under 20k chars of disclaimers.
         today = _dt.datetime.now(_dt.timezone.utc).strftime("%A %d %B %Y")
+        tz_name = (os.getenv("AWDISCORD_TIMEZONE") or "America/Los_Angeles").strip()
+        try:
+            from zoneinfo import ZoneInfo  # noqa: PLC0415
+            local_stamp = _dt.datetime.now(ZoneInfo(tz_name)).strftime("%Y-%m-%d %H:%M %Z")
+        except Exception:  # noqa: BLE001 - fallback if tzdata is unavailable
+            local_stamp = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         team = ""
         others = sorted(p.capitalize() for p in self.personas if p != name)
         if others:
@@ -991,9 +1674,9 @@ class OpenAICompatAgent:
             team = (f"{', '.join(others)} are your fellow agents on this team. A "
                     "question about one of them means that agent, not an outside "
                     "person or company of the same name.")
-        system = "\n\n".join(x for x in (system, team, context, GROUND_RULES,
-                                         self.model_line(model),
-                                         f"Today is {today} (UTC).") if x)
+        system = "\n\n".join(x for x in (GROUND_RULES, self.model_line(model),
+                                         f"Today is {today} (UTC). Current local time: {local_stamp}.",
+                                         team, context, persona_block) if x)
         messages.append({"role": "system", "content": system})
         for turn in history or []:
             if turn.get("role") in ("user", "assistant") and turn.get("content"):
@@ -1014,22 +1697,47 @@ class OpenAICompatAgent:
         """
         self.last_turn_id = uuid.uuid4().hex[:12]
         self.last_tools = []
+        self.last_reasoning = ""
+        self.last_usage = {}
+        self.last_elapsed_ms = 0
         self._evidence = []
         self._first_party = []
         self.last_fact_floor = {}
+        _turn_started = time.monotonic()
         before = getattr(_CALL, "timeout", None)
         _CALL.timeout = timeout
+        effective_context = context
+        if user:
+            try:
+                from .relationships import relationship_prompt_line  # noqa: PLC0415
+                rel_line = relationship_prompt_line(user)
+                if rel_line:
+                    effective_context = "\n\n".join(x for x in (context, rel_line) if x)
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            answer = self._tool_loop(prompt, persona, user, context, tools, history,
+            answer = self._tool_loop(prompt, persona, user, effective_context, tools, history,
                                      images, model)
         finally:
             _CALL.timeout = before
+            self.last_elapsed_ms = int((time.monotonic() - _turn_started) * 1000)
         answer, removed = strip_unfounded_failure_claims(answer, self.last_tools)
         if removed:
             _log_line(event="unfounded_failure_claim_removed", turn=self.last_turn_id,
                       sentences=removed, tools=[c["tool"] for c in self.last_tools])
         if self._evidence:
-            answer = self._fact_floor(answer, prompt, persona, context, history, model)
+            answer = self._fact_floor(answer, prompt, persona, effective_context, history, model)
+        if user and answer:
+            try:
+                from .relationships import record_discord_turn  # noqa: PLC0415
+                record_discord_turn(
+                    user,
+                    str(prompt or ""),
+                    str(answer or ""),
+                    persona=(persona or self.default_persona or "aither"),
+                )
+            except Exception:  # noqa: BLE001
+                pass
         return answer
 
     def _fact_floor(self, answer, prompt, persona, context, history, model) -> str:
@@ -1051,11 +1759,13 @@ class OpenAICompatAgent:
                                                                            "off", "no"):
             def complete(messages: list) -> str:
                 route, finish = self.last_route, self.last_finish
+                reasoning, usage = self.last_reasoning, dict(self.last_usage)
                 try:
                     msg = self._complete({"model": model, "messages": messages,
                                           "max_tokens": 300, "temperature": 0})
                 finally:
                     self.last_route, self.last_finish = route, finish
+                    self.last_reasoning, self.last_usage = reasoning, usage
                 return str(msg.get("content") or "")
         out, report = factfloor.apply(answer, self._evidence, reference, complete,
                                       first_party=self._first_party)
@@ -1070,7 +1780,22 @@ class OpenAICompatAgent:
     def _tool_loop(self, prompt, persona, user, context, tools, history, images,
                    model) -> str:
         messages = self._messages(prompt, persona, context, history, images, model=model)
-        by_name = {t.name: t for t in tools or []}
+        all_tools = list(tools or [])
+        # Include the last 2 history messages in tool-selection hints so follow-ups like
+        # "can you review these?" still surface tools relevant to links just posted above.
+        recent_hint = str(prompt or "")
+        if history:
+            tail = [str(m.get("content") or "")[:400] for m in list(history)[-2:] if isinstance(m, dict)]
+            if tail:
+                recent_hint = recent_hint + "\n" + "\n".join(tail)
+        offered_tools = select_turn_tools(all_tools, recent_hint)
+        by_name = {t.name: t for t in offered_tools}
+        if len(offered_tools) < len(all_tools):
+            t_search, t_invoke = make_tool_search_pair(
+                all_tools, by_name, turn_id=self.last_turn_id or "turn", user=str(user or ""),
+            )
+            by_name[t_search.name] = t_search
+            by_name[t_invoke.name] = t_invoke
         for _round in range(MAX_TOOL_ROUNDS + 1):
             payload = {"model": model, "messages": messages,
                        "max_tokens": getattr(_CALL, "max_tokens", None) or self._max_tokens}
@@ -1078,14 +1803,11 @@ class OpenAICompatAgent:
                 payload["tools"] = [t.schema() for t in by_name.values()]
             if user:
                 payload["user"] = user
-            if self.priority:
-                # "chat:" = a person is waiting; schedulers that keep a slot for
-                # interactive callers match on that prefix, not on this brick's name.
-                payload["metadata"] = {"priority": self.priority, "source": AGENT_SOURCE}
+            self._apply_engine_hints(payload, stream=False)
             try:
                 msg = self._complete(payload)
             except AgentError as exc:
-                if images and getattr(exc, "status", None) == 400:
+                if images and getattr(exc, "status", None) == 400 and not _is_context_overflow(exc, messages):
                     # The lane refused the attachment ("Failed to load image or audio
                     # file"): answer from the text and SAY it was not read. A file the
                     # model cannot decode is not a reason to lose the member's turn.
@@ -1095,6 +1817,38 @@ class OpenAICompatAgent:
                     msg = dict(self._complete(payload))
                     msg["content"] = (str(msg.get("content") or "") + "\n\n"
                                       + ATTACHMENT_UNREAD_NOTE).strip()
+                elif _is_context_overflow(exc, messages):
+                    msg = None
+                    last_exc = exc
+                    for attempt in range(1, MAX_CONTEXT_RETRIES + 1):
+                        cur_chars = _messages_char_len(messages)
+                        body = str(getattr(last_exc, "body", "") or "")
+                        m_ctx = _N_CTX_RE.search(body)
+                        if m_ctx and attempt == 1:
+                            # Reserve space for tool schemas + output tokens (~2.2 chars/tok).
+                            n_ctx = int(m_ctx.group(1))
+                            target = min(int(cur_chars * 0.6), max(6000, int(n_ctx * 2.0)))
+                        else:
+                            target = max(5000, int(cur_chars * 0.55))
+                        shrunk = _shrink_messages(messages, target)
+                        if attempt == MAX_CONTEXT_RETRIES and "tools" in payload:
+                            payload.pop("tools", None)
+                        _log_line(event="context_overflow_retry", turn=self.last_turn_id,
+                                  attempt=attempt, before_chars=cur_chars,
+                                  after_chars=_messages_char_len(shrunk),
+                                  dropped_tools=(attempt == MAX_CONTEXT_RETRIES),
+                                  detail=body[:160])
+                        messages = shrunk
+                        payload["messages"] = messages
+                        try:
+                            msg = self._complete(payload)
+                            break
+                        except AgentError as retry_exc:
+                            if not _is_context_overflow(retry_exc, messages):
+                                raise
+                            last_exc = retry_exc
+                    if msg is None:
+                        raise last_exc
                 else:
                     raise
             calls = msg.get("tool_calls") or []
@@ -1106,8 +1860,13 @@ class OpenAICompatAgent:
                     msg = {"content": strip_tool_markup(msg.get("content") or ""),
                            "tool_calls": calls}
             if not calls:
-                return clean_answer(self._continue_cut(payload, messages,
-                                                       msg.get("content") or ""))
+                content_text = msg.get("content") or ""
+                if has_tool_markup(content_text) and not strip_tool_markup(content_text):
+                    # Model emitted unparsed/unoffered/final-round tool markup with zero
+                    # visible text: retry once with tools stripped rather than failing
+                    # with "the agent tried to call a tool instead of answering".
+                    return self._final_answer(payload, messages, msg)
+                return clean_answer(self._continue_cut(payload, messages, content_text))
             if not offered:
                 # The last round offers no tools, yet some models (and servers) still
                 # emit a call. A person is waiting: answer from what the tools already
@@ -1122,13 +1881,30 @@ class OpenAICompatAgent:
                 args: object = {}
                 try:
                     args = json.loads(fn.get("arguments") or "{}")
-                    result = tool.run(args) if tool else f"no tool named {fn.get('name')!r}"
+                    if tool:
+                        result = tool.run(args)
+                    else:
+                        avail_names = sorted(by_name)
+                        if avail_names:
+                            shown = ", ".join(avail_names[:12])
+                            more = (f" (+{len(avail_names) - 12} more)"
+                                    if len(avail_names) > 12 else "")
+                            result = (
+                                f"no tool named {fn.get('name')!r}. "
+                                f"Available tools: {shown}{more}. "
+                                "Do not list internal tool names to the user; "
+                                "if the message was banter, a joke, or a pun, "
+                                "just answer naturally without tools."
+                            )
+                        else:
+                            result = f"no tool named {fn.get('name')!r}"
                 except Exception as exc:  # the model reads the failure, the bot survives
                     result = f"tool error: {type(exc).__name__}: {exc}"
                 failed = tool_result_failed(result)
                 record = {"tool": str(fn.get("name") or ""), "args": _args_summary(args),
                           "ok": not failed,
                           "error": str(result)[:300] if failed else "",
+                          "preview": "" if failed else _result_preview(result),
                           "ms": int((time.monotonic() - started) * 1000)}
                 self.last_tools.append(record)
                 if not failed and record["tool"] in EVIDENCE_TOOLS:
@@ -1170,6 +1946,11 @@ class OpenAICompatAgent:
         for _ in range(MAX_CONTINUES):
             if self.last_finish != "length":
                 return text
+            if _has_repetition_loop(text) or (
+                _PILLAR_BLOCK_START_RE.search(text)
+                and re.search(r"\[(?:PLAN\+PREDICT|ORCHESTRATE|CREATE)\]", text, re.I)
+            ):
+                return _strip_repetition_and_leaks(text)
             more = {k: v for k, v in payload.items() if k not in ("tools", "tool_choice")}
             more["messages"] = messages + [{"role": "assistant", "content": text},
                                            {"role": "user", "content": CONTINUE_PROMPT}]
@@ -1181,6 +1962,34 @@ class OpenAICompatAgent:
             text = text.rstrip() + CUT_OFF_NOTE
         return text
 
+    def _append_reasoning(self, text: str, *, sep: str = "\n") -> None:
+        if not text or len(self.last_reasoning) >= _MAX_REASONING_CHARS:
+            return
+        chunk = text if sep == "" else text.strip()
+        if not chunk:
+            return
+        if self.last_reasoning and sep:
+            combined = self.last_reasoning + sep + chunk
+        else:
+            combined = self.last_reasoning + chunk
+        self.last_reasoning = combined[:_MAX_REASONING_CHARS]
+
+    def _accumulate_usage(self, usage: dict) -> None:
+        if not isinstance(usage, dict):
+            return
+        for key in ("prompt_tokens", "completion_tokens", "total_tokens", "reasoning_tokens"):
+            val = usage.get(key)
+            if isinstance(val, (int, float)):
+                self.last_usage[key] = int(self.last_usage.get(key) or 0) + int(val)
+        details = usage.get("completion_tokens_details")
+        if isinstance(details, dict):
+            rt = details.get("reasoning_tokens")
+            if isinstance(rt, (int, float)):
+                cur = self.last_usage.setdefault("completion_tokens_details", {})
+                cur["reasoning_tokens"] = int(cur.get("reasoning_tokens") or 0) + int(rt)
+        if isinstance(usage.get("cost_usd"), (int, float)):
+            self.last_usage["cost_usd"] = float(self.last_usage.get("cost_usd") or 0.0) + float(usage["cost_usd"])
+
     def _complete(self, payload: dict) -> dict:
         if self._transport is not None:
             try:
@@ -1189,14 +1998,20 @@ class OpenAICompatAgent:
                     json.dumps(payload).encode(),
                     getattr(_CALL, "timeout", None) or self._timeout)
             except urllib.error.HTTPError as exc:
-                raise _http_error("the agent", exc.code) from exc
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", "replace")[:2000]
+                except Exception:  # noqa: BLE001
+                    pass
+                raise _http_error("the agent", exc.code, body=err_body) from exc
             except TimeoutError as exc:
                 raise AgentTimeoutError("the agent is taking longer than expected") from exc
             except Exception as exc:      # noqa: BLE001 - the answer is safe to show
                 raise AgentError(
                     f"the agent is unreachable right now ({type(exc).__name__})") from exc
             if status >= 400:
-                raise _http_error("the agent", status)
+                err_body = body.decode("utf-8", "replace")[:2000] if isinstance(body, (bytes, bytearray)) else str(body or "")[:2000]
+                raise _http_error("the agent", status, body=err_body)
             try:
                 data = json.loads(body.decode("utf-8"))
             except ValueError as exc:
@@ -1210,14 +2025,24 @@ class OpenAICompatAgent:
                                 who="the agent",
                                 delays=() if probe else RETRY_DELAYS)
         self.last_route = served_route(payload.get("model", ""), data)
+        if isinstance(data.get("usage"), dict) and data["usage"]:
+            self._accumulate_usage(data["usage"])
         try:
             self.last_finish = str(data["choices"][0].get("finish_reason") or "")
         except (KeyError, IndexError, TypeError, AttributeError):
             self.last_finish = ""
         try:
-            return data["choices"][0]["message"] or {}
+            msg = data["choices"][0]["message"] or {}
         except (KeyError, IndexError, TypeError) as exc:
             raise AgentError("the agent returned no answer") from exc
+        if isinstance(msg, dict):
+            reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""
+            if not reasoning and isinstance(msg.get("content"), str) and "<think>" in msg["content"].lower():
+                blocks = [b.strip() for b in _THINK_EXTRACT_RE.findall(msg["content"]) if b.strip()]
+                reasoning = "\n".join(blocks)
+            if reasoning:
+                self._append_reasoning(str(reasoning))
+        return msg
 
     def served_line(self) -> str:
         """'configured X; last answered by Y' -- substitution spelled out, never hidden."""

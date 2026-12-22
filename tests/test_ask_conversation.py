@@ -154,9 +154,14 @@ def test_forty_messages_by_default_and_the_budget_drops_the_oldest():
 def test_questions_about_the_talk_get_the_positions_and_crux_instruction():
     assert turn_context.guidance("what is the potential misunderstanding here")
     assert turn_context.guidance("what is going on here")
+    assert turn_context.guidance("what are they talking about?")
     assert not turn_context.guidance("what is the capital of France")
+    assert not turn_context.guidance("you're talking about it right now")
+    assert not turn_context.guidance("we were talking about fight club")
     prompt = turn_context.with_context("[ctx]", "what's the disagreement?")
     assert "EACH person" in prompt and "**Crux:**" in prompt
+    banter = turn_context.with_context("[ctx]", "you're talking about it right now")
+    assert "**Crux:**" not in banter and "**Fix:**" not in banter
 
 
 # -- /ask reads the conversation ----------------------------------------------------

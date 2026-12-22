@@ -433,3 +433,57 @@ def test_flag_off_unlisted_hosted_guild_still_none(tmp_path, monkeypatch):
     brain = _resolver(tmp_path, FakeGenesis(ACTIVE)).resolve(GUILD, MEMBER)
     assert brain.mode == NONE
     assert brain.reason == "hosted_not_available"
+
+
+def test_owner_listed_guild_on_a_spent_hosted_allowance_answers_on_the_owner_model(
+        tmp_path):
+    """Measured live 2026-11-18: the owner's own server (owner-listed, hosted row
+    active) got "this server's daily allowance is used up" from a gateway 429.
+    The operator chose to serve that server, so the owner's model answers instead."""
+    gateway = _Gateway(status=429)
+    try:
+        resolver = _resolver(tmp_path, FakeGenesis(ACTIVE), base=gateway.base_url,
+                             served=ServedGuilds(guilds=[GUILD]))
+        owner = SpyAgent()
+        dispatcher = Dispatcher(owner, brains=resolver)
+        out = dispatcher.chat(MEMBER, GUILD, "hello")
+        assert out["content"] != HOSTED_QUOTA_TEXT
+        assert "owner answer" in out["content"]      # the fallback agent really answered
+        assert len(gateway.requests) == 1             # one hosted attempt, no retry storm
+        assert len(resolver.agent.calls) + len(owner.calls) == 1
+    finally:
+        gateway.close()
+
+
+def test_fallback_that_also_hits_quota_shows_the_quota_reply_not_a_crash(tmp_path):
+    from awdiscord.brain import OwnerFallbackAgent
+
+    class Spent:
+        def ask(self, prompt, **kwargs):
+            raise HostedQuotaError(HOSTED_QUOTA_TEXT)
+
+    agent = OwnerFallbackAgent(Spent(), Spent(), guild=GUILD)
+    with pytest.raises(HostedQuotaError):
+        agent.ask("hello")
+
+
+def test_fallback_wrapper_only_forwards_kwargs_the_fallback_accepts():
+    from awdiscord.brain import OwnerFallbackAgent
+
+    class Spent:
+        def ask(self, prompt, *, history=None, **kwargs):
+            raise HostedQuotaError(HOSTED_QUOTA_TEXT)
+
+    class Narrow:
+        def __init__(self):
+            self.seen = None
+
+        def ask(self, prompt, *, user=""):
+            self.seen = user
+            return "narrow answer"
+
+    narrow = Narrow()
+    agent = OwnerFallbackAgent(Spent(), narrow, guild=GUILD)
+    assert agent.ask("hi", history=[], user="u1", channel="c") == "narrow answer"
+    assert narrow.seen == "u1"
+    assert agent.last_route["fallback"] == "owner_on_hosted_quota"

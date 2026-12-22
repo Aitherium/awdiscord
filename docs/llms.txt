@@ -7,7 +7,7 @@ Putting an agent in a Discord server usually means one of two bad shapes: a scri
 ## Install
 
 ```
-pip install awdiscord
+pip install git+https://github.com/Aitherium/awdiscord.git
 ```
 
 ## Use it in 30 seconds
@@ -21,9 +21,6 @@ Put an agent you already run into your Discord server as a bot with /ask.
 - [awrelay](https://aitherium.github.io/awrelay/) — Portable agent messaging — findings, alerts, coordination.
 - [awmail](https://aitherium.github.io/awmail/) — Give an agent an email address — send, and actually receive.
 - [awiam](https://aitherium.github.io/awiam/) — Who is this caller? A directory and session store that fails honestly.
-- [awgather](https://aitherium.github.io/awgather/) — Community events that live in your calendar and your Discord at once.
-- [awcrowd](https://aitherium.github.io/awcrowd/) — Ask your crowd, keep every answer, and ask the answers a question.
-- [awstream](https://aitherium.github.io/awstream/) — Dual-stream producer for YouTube Live and Discord Voice with OBS control and a live 1080p Browser Source HUD.
 
 ## Where it lives
 

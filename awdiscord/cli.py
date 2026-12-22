@@ -128,7 +128,80 @@ def _host():
 
 
 def cmd_plugins(args) -> int:
-    """What this machine would load, and why anything failed to."""
+    """List loaded plugins, or install/search/remove packs from the signed registry."""
+    action = getattr(args, "plugins_action", None)
+    if action == "install":
+        from awdiscord import packs
+        from awdiscord.plugins import PluginError
+        target = getattr(args, "target", None)
+        if not target:
+            print("plugins install needs <org>/<pack> or a local path")
+            return 2
+        store = None
+        if getattr(args, "guild", None):
+            from awdiscord.store import GuildStore
+            store = GuildStore()
+        try:
+            out = packs.install(
+                target,
+                force=bool(getattr(args, "force", False)),
+                registry_url=getattr(args, "registry_url", None),
+                public_key_hex=getattr(args, "public_key", None),
+                allow_community=bool(getattr(args, "allow_community", False)),
+                guild_id=getattr(args, "guild", None),
+                store=store,
+            )
+        except PluginError as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2))
+            else:
+                print(f"FAIL  {exc}")
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, **out}, indent=2))
+            return 0
+        sig_note = f", awseal verified ({out['sha256'][:16]}...)" if out.get("signature") == "verified" else ""
+        print(f"installed {out['name']} {out['version']} ({out['kind']}{sig_note}) -> {out['path']}")
+        print(f"commands: /{' /'.join(out['commands'])}")
+        print(f"next: restart the bot (or `awdiscord register`), "
+              f"then /plugins enable {out['name']}")
+        return 0
+    if action == "search":
+        from awdiscord.registry import RegistryError, search_registry
+        query = getattr(args, "target", None) or ""
+        try:
+            hits = search_registry(
+                query,
+                url=getattr(args, "registry_url", None),
+                public_key_hex=getattr(args, "public_key", None),
+            )
+        except RegistryError as exc:
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": False, "error": exc.message, "code": exc.code}, indent=2))
+            else:
+                print(f"FAIL  {exc.message}")
+            return 1
+        if getattr(args, "json", False):
+            print(json.dumps({"ok": True, "query": query, "count": len(hits), "packs": hits}, indent=2))
+            return 0
+        for p in hits:
+            print(f"{p['slug']:<32} {p.get('version', '?'):<8} {p.get('license', '?'):<12} {p.get('summary', '')[:60]}")
+        return 0
+    if action == "remove":
+        from awdiscord import packs
+        from awdiscord.plugins import PluginError
+        target = getattr(args, "target", None)
+        if not target:
+            print("plugins remove needs a plugin name")
+            return 2
+        try:
+            removed = packs.remove(target)
+        except PluginError as exc:
+            print(f"FAIL  {exc}")
+            return 1
+        print(f"removed {removed}")
+        return 0
+
     host = _host()
     rows = [{"name": p.name, "version": p.version, "source": p.source,
              "default": "always" if p.always_on else ("on" if p.default_enabled else "off"),
@@ -197,8 +270,38 @@ def cmd_new_plugin(args) -> int:
     return 0
 
 
+def _wrap_harness_agent(agent, env=None):
+    """Wrap the primary agent in ``HarnessAwareAgent`` when harness routing is enabled.
+
+    Active when ``AWDISCORD_HARNESS_URL`` is set and ``AWDISCORD_HARNESS_AUTOROUTE``
+    is not explicitly disabled (``0``/``false``/``no``/``off``). Fails open to the
+    direct primary agent on missing config or any construction error.
+    """
+    if agent is None:
+        return None
+    e = os.environ if env is None else env
+    if not str(e.get("AWDISCORD_HARNESS_URL") or "").strip():
+        return agent
+    autoroute = str(e.get("AWDISCORD_HARNESS_AUTOROUTE", "1") or "").strip().lower()
+    if autoroute in ("0", "false", "no", "off"):
+        return agent
+    try:
+        from awdiscord.harness_bridge import HarnessAwareAgent, HarnessBridge
+
+        if isinstance(agent, HarnessAwareAgent):
+            return agent
+        bridge = HarnessBridge.from_env(e)
+        if bridge is None:
+            return agent
+        raw_owners = str(e.get("AWDISCORD_OWNERS") or e.get("AWDISCORD_OPERATORS") or "")
+        owners = {o for o in raw_owners.replace(" ", "").split(",") if o}
+        return HarnessAwareAgent(agent, bridge, owners=owners)
+    except Exception:  # noqa: BLE001 - fail open to direct primary agent
+        return agent
+
+
 def cmd_run(args) -> int:
-    from awdiscord.agent import EchoAgent
+    from awdiscord.agent import A2AAgent, EchoAgent, OpenAICompatAgent
     from awdiscord.gateway import Bot
     if args.inbox_port:
         # Started by a supervisor (adk addon, awsh): it health-checks GET /health on
@@ -211,7 +314,11 @@ def cmd_run(args) -> int:
             tok = secrets.token_hex(24)
             write_env({"AWDISCORD_INBOX_TOKEN": tok})
             os.environ["AWDISCORD_INBOX_TOKEN"] = tok
-    Bot.from_env(agent=EchoAgent() if args.echo else None).run()
+    if args.echo:
+        agent = EchoAgent()
+    else:
+        agent = _wrap_harness_agent(A2AAgent.from_env() or OpenAICompatAgent.from_env())
+    Bot.from_env(agent=agent).run()
     return 0
 
 
@@ -603,7 +710,18 @@ def main(argv=None) -> int:
     s.add_argument("--callback")
     s.set_defaults(fn=cmd_approval)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
-    s = sub.add_parser("plugins", help="list the plugins this machine loads")
+    s = sub.add_parser("plugins", help="list plugins, or install/search/remove signed packs")
+    s.add_argument("plugins_action", nargs="?", choices=["list", "install", "search", "remove"],
+                   default=None, help="optional action: list, install, search, remove")
+    s.add_argument("target", nargs="?", help="<org>/<pack>, local path, search query, or plugin name")
+    s.add_argument("--force", action="store_true", help="overwrite an existing plugin/pack")
+    s.add_argument("--registry-url", dest="registry_url", default=None,
+                   help="signed registry.json URL (default: AITHER_PACK_REGISTRY_URL)")
+    s.add_argument("--public-key", dest="public_key", default=None,
+                   help="expected awseal Ed25519 public key hex")
+    s.add_argument("--allow-community", dest="allow_community", action="store_true",
+                   help="allow community packs from non-first-party orgs")
+    s.add_argument("--guild", default=None, help="verify approval for this Discord guild id")
     s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_plugins)
     s = sub.add_parser("new-plugin", help="scaffold a plugin into the plugin dir")
@@ -624,8 +742,15 @@ def main(argv=None) -> int:
     s.set_defaults(fn=cmd_setup)
     s = sub.add_parser("pack", help="install, list or remove packs")
     s.add_argument("action", choices=["install", "list", "remove"])
-    s.add_argument("target", nargs="?", help="dir, .py file or git URL[#subdir]; or a name")
+    s.add_argument("target", nargs="?", help="<org>/<pack>, dir, .py file or git URL[#subdir]; or a name")
     s.add_argument("--force", action="store_true")
+    s.add_argument("--registry-url", dest="registry_url", default=None,
+                   help="signed registry.json URL (default: AITHER_PACK_REGISTRY_URL)")
+    s.add_argument("--public-key", dest="public_key", default=None,
+                   help="expected awseal Ed25519 public key hex")
+    s.add_argument("--allow-community", dest="allow_community", action="store_true",
+                   help="allow community packs from non-first-party orgs")
+    s.add_argument("--json", action="store_true")
     s.set_defaults(fn=cmd_pack)
     args = p.parse_args(argv)
     if args.self_test:
@@ -654,8 +779,18 @@ def cmd_pack(args) -> int:
             print(f"pack {args.action} needs a target")
             return 2
         if args.action == "install":
-            out = packs.install(args.target, force=args.force)
-            print(f"installed {out['name']} {out['version']} ({out['kind']}) -> {out['path']}")
+            out = packs.install(
+                args.target,
+                force=args.force,
+                registry_url=getattr(args, "registry_url", None),
+                public_key_hex=getattr(args, "public_key", None),
+                allow_community=bool(getattr(args, "allow_community", False)),
+            )
+            if getattr(args, "json", False):
+                print(json.dumps({"ok": True, **out}, indent=2))
+                return 0
+            sig_note = f", awseal verified ({out['sha256'][:16]}...)" if out.get("signature") == "verified" else ""
+            print(f"installed {out['name']} {out['version']} ({out['kind']}{sig_note}) -> {out['path']}")
             print(f"commands: /{' /'.join(out['commands'])}")
             print(f"next: restart the bot (or `awdiscord register`), "
                   f"then /plugins enable {out['name']}")
