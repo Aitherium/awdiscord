@@ -183,7 +183,7 @@ def test_a_plugin_that_owns_them_is_not_double_registered():
         def owns(self, name):
             return name in (CLAIM_CMD, LINK_CMD)
 
-        def command_defs(self):
+        def command_defs(self, **_kw):
             return [dict(d) for d in defs]
 
     names = [body["name"] for body in commands(host=Host())]

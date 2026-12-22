@@ -2974,10 +2974,13 @@ class Bot:
         if (not mentioned and not is_dm and not bool(message.author.bot) and guild_id
                 and channel_id not in muted_threads):
             parent_id = str(getattr(message.channel, "parent_id", "") or "")
+            # Unmentioned engagement MUST fail closed when channel listing is unavailable
+            # (for_guild() returns None), unlike containment's is_bot_channel() which fails open.
+            resolved_bot_ch = self._channels().for_guild(guild_id)
             in_bot_ch = (
                 channel_id in self.__dict__.get("_work_threads", set())
                 or _is_own_thread(message.channel, client_user)
-                or self._channels().is_bot_channel(guild_id, channel_id, parent_id)
+                or (bool(resolved_bot_ch) and resolved_bot_ch in (channel_id, parent_id))
                 or _channel_looks_like_bot_channel(message.channel)
             )
             last_map = self.__dict__.setdefault("_last_bot_reply_at", {})
@@ -3016,7 +3019,9 @@ class Bot:
         # lane for a prose answer (owner/partner 2026-11-20). Every hook returns
         # False for anything that is not its kind, so ordinary chat is untouched.
         if (mentioned and not is_dm and not author_bot and guild_id
-                and self.host is not None and self.host.has_mention_hooks(guild_id)):
+                and self.host is not None
+                and callable(getattr(self.host, "has_mention_hooks", None))
+                and self.host.has_mention_hooks(guild_id)):
             try:
                 handled = await asyncio.to_thread(self.host.dispatch_mention, {
                     "id": str(message.id), "channel_id": channel_id,

@@ -294,7 +294,7 @@ def test_an_agent_error_still_returns_a_reply(monkeypatch):
         name = "a"
 
         def ask(self, prompt, **kwargs):
-            raise AgentError("the agent is unreachable right now")
+            raise AgentError("model rejected the request (HTTP 400)")
 
         def health(self):
             return "down"

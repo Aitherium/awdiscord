@@ -114,7 +114,7 @@ def test_markup_with_tools_offered_runs_the_tool():
 
 
 def test_markup_without_tools_is_never_posted():
-    a, _ = _agent([{"content": DSML}])
+    a, _ = _agent([{"content": DSML}, {"content": DSML}])
     with pytest.raises(AgentError):
         a.ask("hello")
 

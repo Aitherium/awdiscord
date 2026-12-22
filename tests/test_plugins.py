@@ -56,7 +56,7 @@ def disp():
 def test_builtins_load_and_register(disp):
     assert {"plugins", "community", "projects"} <= set(disp.host.plugins)
     names = [c["name"] for c in commands([], host=disp.host)]
-    assert names[:4] == ["ask", "share", "settings", "status"]
+    assert names[:5] == ["ask", "share", "settings", "command-role", "status"]
     assert {"plugins", "poll", "faq", "task", "standup"} <= set(names)
     assert disp.host.errors == {}
 
@@ -245,9 +245,8 @@ def test_dir_plugins_load_and_broken_ones_are_reported(tmp_path, monkeypatch):
 
 def test_only_filter_keeps_the_manager():
     host = build_host(GuildStore(":memory:"), only=["projects"])
-    # the two always-on plugins survive any filter: the manager, and the view of
-    # what the bot hears (a privacy surface an env line must not remove)
-    assert set(host.plugins) == {"plugins", "projects", "hearing"}
+    # the always-on plugins survive any filter: manager, hearing (privacy), guild_info
+    assert set(host.plugins) == {"plugins", "projects", "hearing", "guild_info"}
 
 
 def test_mention_chat_strips_the_mention_and_uses_plugin_context(disp):

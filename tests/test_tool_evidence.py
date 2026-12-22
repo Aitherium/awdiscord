@@ -41,7 +41,7 @@ def test_each_tool_call_is_logged_as_a_json_line_and_recorded(monkeypatch, capsy
     assert calls[0]["turn"] == agent.last_turn_id and "aitherkvcache" in calls[0]["args"]
     assert "ms" in calls[0]
     assert agent.last_tools == [{k: calls[0][k] for k in ("tool", "args", "ok", "error",
-                                                           "ms")}]
+                                                           "preview", "ms")}]
 
 
 def test_a_failure_claim_with_no_failed_tool_is_removed(monkeypatch):

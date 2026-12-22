@@ -215,7 +215,7 @@ def test_ask_clips_long_answers():
 
 def test_ask_agent_error_is_shown_not_raised():
     def boom(prompt):
-        raise AgentError("the agent is unreachable right now")
+        raise AgentError("model rejected the request (HTTP 400)")
     res = Dispatcher(CallableAgent(boom)).handle(_ask())
     assert "could not answer" in res.deferred()["content"]
 
@@ -262,8 +262,8 @@ def test_button_press_updates_card(tmp_path):
 
 def test_commands_shape():
     cmds = commands(["aither", "lyra"])
-    assert [c["name"] for c in cmds] == ["ask", "share", "settings", "status", "model",
-                                         "selfhost", "artifact",
+    assert [c["name"] for c in cmds] == ["ask", "share", "settings", "command-role", "status",
+                                         "playground", "model", "selfhost", "artifact",
                                          "aither-ignore", "aither-unignore",
                                          "Ask Aither about this",
                                          "Aither: investigate", "Aither: fix this",
@@ -272,7 +272,7 @@ def test_commands_shape():
     assert [c["value"] for c in persona["choices"]] == ["aither", "lyra"]
     # A message context-menu command takes a name and a type ONLY: Discord
     # rejects a description or options on type 3.
-    for cmd in cmds[9:12]:
+    for cmd in cmds[11:14]:
         assert cmd["type"] == MESSAGE_COMMAND
         assert set(cmd) == {"name", "type"}
 
@@ -308,7 +308,8 @@ def test_openai_compat_sends_persona_system_prompt(monkeypatch):
     assert agent.ask("hi", persona="Lyra") == "hello"
     assert sent["messages"][0]["role"] == "system"
     system = sent["messages"][0]["content"]
-    assert system.startswith("I am Lyra.\n\nGround rules for this chat:")
+    assert system.startswith("Ground rules for this chat:")
+    assert "I am Lyra." in system
     assert "Never invent specifics" in system
     assert "Never mark a check as passed" in system
     assert "never offer to" in system
@@ -319,7 +320,9 @@ def test_openai_compat_sends_persona_system_prompt(monkeypatch):
     assert "\n\nToday is " in system
 
 
-def test_openai_compat_unreachable_is_agent_error():
+def test_openai_compat_unreachable_is_agent_error(monkeypatch):
+    import awdiscord.agent as _agent_mod
+    monkeypatch.setattr(_agent_mod, "RETRY_DELAYS", ())
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]

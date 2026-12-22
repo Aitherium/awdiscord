@@ -122,7 +122,8 @@ def test_a_partner_member_never_gets_the_fleet_tool(tmp_path):
 
 def test_a_queue_that_never_frees_says_what_failed_never_ask_again(tmp_path, monkeypatch):
     # Owner 2026-11-11: "why not just let it wait until it can do it??"
-    monkeypatch.setenv("AWDISCORD_PATIENCE_S", "0")
+    monkeypatch.setenv("AWDISCORD_PATIENCE_S", "0.01")
+    monkeypatch.setenv("AWDISCORD_THREAD_PATIENCE_S", "0.01")
     dispatcher, agent, _ = _dispatcher(
         tmp_path, error=AgentTimeoutError("the agent is taking longer than expected"))
     out = dispatcher.chat(OP, PARTNER, "hello", channel=CHANNEL)
@@ -133,7 +134,7 @@ def test_a_queue_that_never_frees_says_what_failed_never_ask_again(tmp_path, mon
 
 
 def test_a_timeout_on_ask_names_the_failure_for_a_member_too(tmp_path, monkeypatch):
-    monkeypatch.setenv("AWDISCORD_PATIENCE_S", "0")
+    monkeypatch.setenv("AWDISCORD_PATIENCE_S", "0.01")
     dispatcher, agent, _ = _dispatcher(
         tmp_path, error=AgentTimeoutError("the agent is taking longer than expected"))
     res = dispatcher.handle({
