@@ -3582,6 +3582,7 @@ class Bot:
             "openaw_sync", "openaw_slug", "openaw_base", "openaw_github_org",
             "openaw_sync_minutes", "openaw_news_only", "openaw_news_channels",
             "intel_dir", "pulse_channel_id", "pulse_poll", "pulse_poll_hours",
+            "channel_modes",
         }
         updated = dict(cur)
         for k, v in (patch or {}).items():
