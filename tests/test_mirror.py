@@ -126,3 +126,63 @@ def test_feed_itself_refuses_an_unmirrored_guild(monkeypatch):
             "guild_id": 999}
     assert mirror.feed("message_edit", edit) is False                     # raw edit too
 
+
+def test_disabled_mirror_url_skips_queuing(monkeypatch):
+    monkeypatch.setenv("AWDISCORD_MIRROR_GUILDS", "147")
+    monkeypatch.setenv("AWDISCORD_MIRROR_URL", "off")
+    msg = {"id": 1, "channel_id": 2, "guild_id": 147, "content": "x", "author": {"id": 3}}
+    assert mirror.feed("message", msg) is False
+    assert mirror.stats()["target"] == ""
+
+
+def test_unconfigured_unreachable_target_pauses_without_warning_spam(monkeypatch, caplog):
+    import logging
+    import urllib.error
+
+    mirror._reset_state()
+    monkeypatch.delenv("AWDISCORD_MIRROR_URL", raising=False)
+    calls = []
+
+    def fail_post(url, body, timeout=20.0):
+        calls.append(url)
+        raise urllib.error.URLError("Name or service not known")
+
+    monkeypatch.setattr(mirror, "_post", fail_post)
+    with caplog.at_level(logging.INFO, logger="awdiscord.mirror"):
+        assert mirror._deliver_one({"kind": "message", "payload": {"id": "1"}}, now=100.0) is False
+        assert mirror._deliver_one({"kind": "message", "payload": {"id": "2"}}, now=160.0) is False
+        assert mirror._deliver_one({"kind": "message", "payload": {"id": "3"}}, now=220.0) is False
+    assert len(calls) == 1
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert any("pausing probes" in r.message for r in caplog.records)
+    assert mirror.stats()["suppressed"] == 2
+    mirror._reset_state()
+
+
+def test_configured_target_warns_once_backs_off_and_logs_recovery(monkeypatch, caplog):
+    import logging
+    import urllib.error
+
+    mirror._reset_state()
+    monkeypatch.setenv("AWDISCORD_MIRROR_URL", "https://relay.example.internal:8228")
+    state = {"fail": True, "calls": 0}
+
+    def fake_post(url, body, timeout=20.0):
+        state["calls"] += 1
+        if state["fail"]:
+            raise urllib.error.URLError("connection refused")
+        return 200
+
+    monkeypatch.setattr(mirror, "_post", fake_post)
+    with caplog.at_level(logging.INFO, logger="awdiscord.mirror"):
+        assert mirror._deliver_one({"kind": "message", "payload": {"id": "1"}}, now=10.0) is False
+        assert mirror._deliver_one({"kind": "message", "payload": {"id": "2"}}, now=40.0) is False
+        assert mirror._deliver_one({"kind": "message", "payload": {"id": "3"}}, now=75.0) is False
+        state["fail"] = False
+        assert mirror._deliver_one({"kind": "message", "payload": {"id": "4"}}, now=400.0) is True
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert any("recovered" in r.message for r in caplog.records)
+    assert state["calls"] == 3
+    mirror._reset_state()
+

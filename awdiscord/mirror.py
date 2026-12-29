@@ -27,6 +27,8 @@ import logging
 import os
 import queue
 import threading
+import time
+import urllib.error
 import urllib.request
 from typing import Any, Dict, Optional
 
@@ -40,12 +42,24 @@ KINDS = frozenset({"message", "message_edit", "message_delete", "bulk_message_de
 #: inside `aither.network` both resolve, and this one is the one the unit publishes.
 DEFAULT_URL = "https://aitheros-discordrelaybridge:8228"
 _QUEUE_MAX = 2000
+_DISABLED_VALUES = frozenset({"0", "off", "none", "false"})
+#: Pause legacy probes for 1 h when AWDISCORD_MIRROR_URL is unset and the default
+#: host is unreachable, preventing 60 s URLError warning spam.
+_UNCONFIGURED_BACKOFF_S = 3600.0
+#: Exponential backoff steps (seconds) when an explicitly configured target fails.
+_BACKOFF_STEPS = (60.0, 300.0, 900.0, 3600.0)
 _queue: "queue.Queue[Optional[Dict[str, Any]]]" = queue.Queue(maxsize=_QUEUE_MAX)
 _started = False
 _lock = threading.Lock()
 _dropped = 0
 #: Events NOT sent because their guild is not mirrored, per guild id ("dm" = no guild).
 _refused_guilds: Dict[str, int] = {}
+_unreachable_until = 0.0
+_consecutive_failures = 0
+_suppressed_failures = 0
+_last_error = ""
+_unconfigured_logged = False
+_warned_outage = False
 
 
 def _g(obj: Any, name: str, default: Any = None) -> Any:
@@ -136,8 +150,27 @@ def to_payload(kind: str, obj: Any) -> Dict[str, Any]:
     return json.loads(json.dumps(obj, default=str)) if not isinstance(obj, dict) else dict(obj)
 
 
+def _configured_target() -> str:
+    return (os.getenv("AWDISCORD_MIRROR_URL") or "").strip()
+
+
 def _target() -> str:
-    return (os.getenv("AWDISCORD_MIRROR_URL") or DEFAULT_URL).rstrip("/")
+    cfg = _configured_target()
+    if cfg.lower() in _DISABLED_VALUES:
+        return ""
+    return (cfg or DEFAULT_URL).rstrip("/")
+
+
+def _reset_state() -> None:
+    """Reset backoff counters (used by tests)."""
+    global _unreachable_until, _consecutive_failures, _suppressed_failures
+    global _last_error, _unconfigured_logged, _warned_outage
+    _unreachable_until = 0.0
+    _consecutive_failures = 0
+    _suppressed_failures = 0
+    _last_error = ""
+    _unconfigured_logged = False
+    _warned_outage = False
 
 
 def _headers() -> Dict[str, str]:
@@ -162,18 +195,69 @@ def _post(url: str, body: Dict[str, Any], timeout: float = 20.0) -> int:
         return int(getattr(resp, "status", 0) or 0)
 
 
+def _deliver_one(item: Dict[str, Any], now: Optional[float] = None) -> bool:
+    """Send one event to the legacy bridge, applying backoff when unreachable."""
+    global _unreachable_until, _consecutive_failures, _suppressed_failures
+    global _last_error, _unconfigured_logged, _warned_outage
+    target = _target()
+    if not target:
+        return False
+    ts = time.monotonic() if now is None else now
+    if ts < _unreachable_until:
+        _suppressed_failures += 1
+        return False
+    try:
+        _post(target + "/bridge/discord/event", item)
+    except Exception as exc:  # noqa: BLE001 - the mirror must never kill the bot
+        _consecutive_failures += 1
+        _last_error = type(exc).__name__
+        unconfigured = not bool(_configured_target())
+        conn_err = isinstance(exc, (urllib.error.URLError, OSError))
+        if unconfigured and conn_err:
+            _unreachable_until = ts + _UNCONFIGURED_BACKOFF_S
+            if not _unconfigured_logged:
+                _unconfigured_logged = True
+                log.info(
+                    "legacy mirror target %s unreachable (%s); pausing probes for %ds",
+                    target, type(exc).__name__, int(_UNCONFIGURED_BACKOFF_S),
+                )
+            else:
+                _suppressed_failures += 1
+        else:
+            step = min(_consecutive_failures - 1, len(_BACKOFF_STEPS) - 1)
+            backoff = _BACKOFF_STEPS[step]
+            _unreachable_until = ts + backoff
+            if not _warned_outage:
+                _warned_outage = True
+                log.warning(
+                    "mirror feed failed: %s (backing off %ds)",
+                    type(exc).__name__, int(backoff),
+                )
+            else:
+                _suppressed_failures += 1
+        return False
+    if _consecutive_failures > 0:
+        log.info(
+            "mirror feed recovered after %d failure(s) (%d skipped)",
+            _consecutive_failures, _suppressed_failures,
+        )
+    _consecutive_failures = 0
+    _suppressed_failures = 0
+    _unreachable_until = 0.0
+    _last_error = ""
+    _unconfigured_logged = False
+    _warned_outage = False
+    return True
+
+
 def _drain() -> None:
     """One daemon thread: never raises, never logs a body, drops under backpressure."""
-    global _dropped
-    url = _target() + "/bridge/discord/event"
     while True:
         item = _queue.get()
         if item is None:
             return
         try:
-            _post(url, item)
-        except Exception as exc:  # noqa: BLE001 - the mirror must never kill the bot
-            log.warning("mirror feed failed: %s", type(exc).__name__)
+            _deliver_one(item)
         finally:
             _queue.task_done()
 
@@ -196,6 +280,8 @@ def feed(kind: str, obj: Any) -> bool:
     """
     global _dropped
     if kind not in KINDS or obj is None:
+        return False
+    if not _target():
         return False
     try:
         payload = to_payload(kind, obj)
@@ -249,6 +335,10 @@ def feed_guild(kind: str, obj: Any, guild_id: Any) -> bool:
 
 def stats() -> Dict[str, Any]:
     return {"queued": _queue.qsize(), "dropped": _dropped, "target": _target(),
+            "configured": bool(_configured_target()),
+            "paused": time.monotonic() < _unreachable_until,
+            "consecutive_failures": _consecutive_failures,
+            "suppressed": _suppressed_failures, "last_error": _last_error,
             "guilds": sorted(mirror_guilds()), "refused_guilds": dict(_refused_guilds),
             "internal_key": bool(os.getenv("AITHER_INTERNAL_SECRET"))}
 
