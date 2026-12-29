@@ -3456,6 +3456,199 @@ class Bot:
 
         client.run(self._token, log_handler=None)
 
+    # -- C2 control plane (openAW workspace <-> live bot) --------------------------
+    def c2_guild_state(self, guild_id: str) -> dict:
+        """Return live per-guild C2 config, plugin states, sentry, watch & mirror."""
+        gid = str(guild_id or "").strip()
+        host = self.host
+        store = getattr(host, "store", None) if host is not None else None
+        plugins_out: list[dict] = []
+        if host is not None:
+            for name, p in sorted((host.plugins or {}).items()):
+                plugins_out.append({
+                    "name": name,
+                    "enabled": bool(host.enabled(gid or None, name)),
+                    "always_on": bool(getattr(p, "always_on", False)),
+                    "default_enabled": bool(getattr(p, "default_enabled", False)),
+                    "description": str(getattr(p, "description", "") or "")[:160],
+                    "commands": [c.name for c in (getattr(p, "commands", None) or ())],
+                    "tool_count": len(getattr(p, "tools", None) or ()),
+                })
+        c2_cfg = store.get(gid, "_c2", "config", {}) if (store and gid) else {}
+        sentry_cfg = store.get(gid, "aitherium-sentry", "config", {}) if (store and gid) else {}
+        sentry_cp = store.get(gid, "aitherium-sentry", "cp:config", {}) if (store and gid) else {}
+        watch_cfg = store.get(gid, "channel-watch", "watch:config", {}) if (store and gid) else {}
+        role_rules = store.get(gid, "_cmd_roles", "rules", {}) if (store and gid) else {}
+        mirror = openaw_mirror.stats()
+        guild_mirror = (mirror.get("guilds") or {}).get(gid) if gid else None
+        return {
+            "ok": True,
+            "guild_id": gid,
+            "connected": bool(self.state.get("connected")),
+            "user": self.state.get("user"),
+            "version": self.state.get("version"),
+            "config": c2_cfg if isinstance(c2_cfg, dict) else {},
+            "plugins": plugins_out,
+            "enabled_plugins": [p["name"] for p in plugins_out if p["enabled"]],
+            "sentry": {
+                "config": sentry_cfg if isinstance(sentry_cfg, dict) else {},
+                "cp_config": sentry_cp if isinstance(sentry_cp, dict) else {},
+            },
+            "watch": watch_cfg if isinstance(watch_cfg, dict) else {},
+            "role_rules": role_rules if isinstance(role_rules, dict) else {},
+            "mirror": guild_mirror,
+            "mirror_counts": mirror.get("counts") or {},
+        }
+
+    def c2_configure(self, guild_id: str, config: dict, actor: str = "") -> dict:
+        """Persist live guild C2 config into GuildStore and sync sentry stage."""
+        gid = str(guild_id or "").strip()
+        if not gid:
+            raise ValueError("guild_id is required")
+        if self.host is None or getattr(self.host, "store", None) is None:
+            raise RuntimeError("plugin store is unavailable")
+        store = self.host.store
+        prev = store.get(gid, "_c2", "config", {})
+        if not isinstance(prev, dict):
+            prev = {}
+        merged = dict(prev)
+        allowed_keys = (
+            "bot_handle", "bot_name", "enabled", "community_stage", "persona_mode",
+            "model_profile", "system_prompt", "status_channel_id", "ops_channel_id",
+            "bot_channel_id", "auto_reply_channels", "mirror_channels", "capabilities",
+        )
+        for k in allowed_keys:
+            if k in config and config[k] is not None:
+                merged[k] = config[k]
+        merged["updated_by"] = str(actor or "openaw-c2")[:64]
+        merged["updated_at"] = int(time.time())
+        store.set(gid, "_c2", "config", merged)
+
+        # Sync moderation stage + ops alert channel into aitherium-sentry live.
+        stage = str(merged.get("community_stage") or "").strip().lower()
+        if stage in ("observe", "hide", "full", "off"):
+            cp = store.get(gid, "aitherium-sentry", "cp:config", {})
+            if not isinstance(cp, dict):
+                cp = {}
+            cp["stage"] = stage
+            if merged.get("ops_channel_id"):
+                cp["mod_log_channel"] = str(merged["ops_channel_id"])
+            store.set(gid, "aitherium-sentry", "cp:config", cp)
+        if merged.get("ops_channel_id"):
+            sc = store.get(gid, "aitherium-sentry", "config", {})
+            if not isinstance(sc, dict):
+                sc = {"enabled": True, "mode": "warn+alert"}
+            sc["alert_channel"] = str(merged["ops_channel_id"])
+            store.set(gid, "aitherium-sentry", "config", sc)
+
+        _log(event="c2_configure", guild=gid, stage=stage, actor=merged["updated_by"])
+        return {"ok": True, "synced": True, "guild_id": gid, "config": merged}
+
+    def c2_set_plugin(self, guild_id: str, plugin: str, enabled: bool) -> dict:
+        """Enable or disable a plugin for a guild and trigger live command sync."""
+        gid = str(guild_id or "").strip()
+        pname = str(plugin or "").strip()
+        if not gid or not pname:
+            raise ValueError("guild_id and plugin are required")
+        if self.host is None:
+            raise RuntimeError("plugin host is unavailable")
+        self.host.set_enabled(gid, pname, bool(enabled))
+        _log(event="c2_plugin", guild=gid, plugin=pname, enabled=bool(enabled))
+        return {
+            "ok": True,
+            "guild_id": gid,
+            "plugin": pname,
+            "enabled": bool(self.host.enabled(gid, pname)),
+        }
+
+    def c2_set_watch(self, guild_id: str, patch: dict, enable_plugin: bool = True) -> dict:
+        """Update channel-watch watch:config in GuildStore and optionally enable it."""
+        gid = str(guild_id or "").strip()
+        if not gid:
+            raise ValueError("guild_id is required")
+        if self.host is None or getattr(self.host, "store", None) is None:
+            raise RuntimeError("plugin store is unavailable")
+        store = self.host.store
+        cur = store.get(gid, "channel-watch", "watch:config", {})
+        if not isinstance(cur, dict):
+            cur = {}
+        allowed = {
+            "enabled", "categories", "channels", "exclude_channels", "suffixes",
+            "auto_reply", "reply_after_hours", "reply_max_age_hours", "replies_per_sweep",
+            "digest_channel", "digest_hour_utc", "weekly_weekday", "feed_channel",
+            "channel_names", "fast_path", "fast_after_minutes", "fast_per_hour",
+            "research", "research_queries", "track_board", "summary_every",
+            "cards", "pulse", "pulse_hour", "feedback_poll_days", "timezone",
+            "openaw_sync", "openaw_slug", "openaw_base", "openaw_github_org",
+            "openaw_sync_minutes", "openaw_news_only", "openaw_news_channels",
+            "intel_dir", "pulse_channel_id", "pulse_poll", "pulse_poll_hours",
+        }
+        updated = dict(cur)
+        for k, v in (patch or {}).items():
+            if k in allowed:
+                updated[k] = v
+        store.set(gid, "channel-watch", "watch:config", updated)
+        if enable_plugin and "channel-watch" in (self.host.plugins or {}):
+            self.host.set_enabled(gid, "channel-watch", True)
+        _log(event="c2_watch", guild=gid, enabled=bool(updated.get("enabled")))
+        return {"ok": True, "guild_id": gid, "watch": updated}
+
+    def c2_set_roles(self, guild_id: str, rules: dict) -> dict:
+        """Persist per-guild command role overrides in GuildStore."""
+        gid = str(guild_id or "").strip()
+        if not gid:
+            raise ValueError("guild_id is required")
+        if self.host is None or getattr(self.host, "store", None) is None:
+            raise RuntimeError("plugin store is unavailable")
+        if not isinstance(rules, dict):
+            raise ValueError("rules must be an object")
+        self.host.store.set(gid, "_cmd_roles", "rules", rules)
+        _log(event="c2_roles", guild=gid, keys=len(rules))
+        return {"ok": True, "guild_id": gid, "role_rules": rules}
+
+    def c2_test_prompt(
+        self,
+        guild_id: str,
+        prompt: str,
+        channel_id: str = "",
+        actor: str = "openaw-c2",
+    ) -> dict:
+        """Dry-run a prompt with the guild's live persona + C2 turn_context (no Discord post)."""
+        gid = str(guild_id or "").strip()
+        text = str(prompt or "").strip()[:1200]
+        if not text:
+            raise ValueError("prompt is required")
+        if self.agent is None:
+            raise RuntimeError("agent is unavailable")
+        t0 = time.monotonic()
+        ctx_parts: list[str] = []
+        if self.host is not None:
+            p_ctx = self.host.persona_for(gid or None, question=text)
+            if p_ctx:
+                ctx_parts.append(p_ctx)
+            t_ctx = self.host.turn_context_for(gid or None, {
+                "user": str(actor or "openaw-c2"),
+                "guild": gid,
+                "channel": str(channel_id or ""),
+                "author_name": str(actor or "openaw-c2"),
+                "role_names": [],
+                "question": text,
+            })
+            if t_ctx:
+                ctx_parts.append(t_ctx)
+        context = "\n\n".join(ctx_parts)
+        ans = self.agent.ask(text, user=str(actor or "openaw-c2"), context=context)
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return {
+            "ok": True,
+            "dry_run": True,
+            "guild_id": gid,
+            "channel_id": str(channel_id or ""),
+            "latency_ms": elapsed_ms,
+            "context_chars": len(context),
+            "answer": str(ans or "")[:3000],
+        }
+
     # -- inbox ---------------------------------------------------------------------
     def _start_inbox(self) -> None:
         if not self._inbox_token:
@@ -3494,6 +3687,14 @@ class Bot:
                         self._send(401, {"error": "bearer required"})
                     else:
                         self._send(200, openaw_mirror.stats())
+                elif self.path.startswith("/c2/guild"):
+                    if not self._authed():
+                        self._send(401, {"error": "bearer required"})
+                    else:
+                        from urllib.parse import parse_qs, urlparse
+                        q = parse_qs(urlparse(self.path).query)
+                        gid = (q.get("guild_id") or [""])[0]
+                        self._send(200, bot.c2_guild_state(gid))
                 elif self.path == "/voice/status":
                     if not self._authed():
                         self._send(401, {"error": "bearer required"})
@@ -3573,6 +3774,48 @@ class Bot:
                         kind = str(body.get("kind") or "message")
                         event_obj = body.get("event") if isinstance(body.get("event"), dict) else body
                         out = openaw_mirror.dispatch_sync(kind, event_obj)
+                    elif self.path == "/c2/config":
+                        cfg = body.get("config") if isinstance(body.get("config"), dict) else body
+                        out = bot.c2_configure(
+                            str(body.get("guild_id") or cfg.get("guild_id") or ""),
+                            cfg,
+                            actor=str(body.get("actor") or ""),
+                        )
+                    elif self.path == "/c2/plugins":
+                        out = bot.c2_set_plugin(
+                            str(body.get("guild_id") or ""),
+                            str(body.get("plugin") or ""),
+                            bool(body.get("enabled", True)),
+                        )
+                    elif self.path == "/c2/watch":
+                        raw_w = body.get("watch")
+                        watch_patch = raw_w if isinstance(raw_w, dict) else body
+                        out = bot.c2_set_watch(
+                            str(body.get("guild_id") or ""),
+                            watch_patch,
+                            enable_plugin=bool(body.get("enable_plugin", True)),
+                        )
+                    elif self.path == "/c2/mirror":
+                        out = openaw_mirror.set_guild_channels(
+                            str(body.get("guild_id") or ""),
+                            str(body.get("slug") or body.get("project_slug") or ""),
+                            list(body.get("channels") or []),
+                            enabled=bool(body.get("enabled", True)),
+                            include_threads=bool(body.get("include_threads", True)),
+                            include_bots=bool(body.get("include_bots", False)),
+                        )
+                    elif self.path == "/c2/roles":
+                        out = bot.c2_set_roles(
+                            str(body.get("guild_id") or ""),
+                            body.get("role_rules") or body.get("rules") or {},
+                        )
+                    elif self.path == "/c2/test-prompt":
+                        out = bot.c2_test_prompt(
+                            str(body.get("guild_id") or ""),
+                            str(body.get("prompt") or body.get("content") or ""),
+                            channel_id=str(body.get("channel_id") or ""),
+                            actor=str(body.get("actor") or "openaw-c2"),
+                        )
                     elif self.path == "/voice/join":
                         if bot.voice is None:
                             self._send(409, {"error": "voice is not enabled"})

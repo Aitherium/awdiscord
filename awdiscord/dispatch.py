@@ -2371,7 +2371,9 @@ class Dispatcher:
         """
         trusted_brain = getattr(brain, "mode", "owner") in ("owner", "hosted")
         kwargs: dict = {}
-        asker = self.asker_context(guild, user, author_name, role_names, question)
+        asker = self.asker_context(
+            guild, user, author_name, role_names, question, channel=channel,
+        )
         if asker:
             context = asker + ("\n\n" + context if context else "")
         tools = (self.host.tools_for(guild, user, channel=channel, message=message,
@@ -2471,7 +2473,8 @@ class Dispatcher:
         return {k: v for k, v in kwargs.items() if _accepts(ask, k)}
 
     def asker_context(self, guild, user: str = "", author_name: str = "",
-                      role_names=None, question: str = "") -> str:
+                      role_names=None, question: str = "",
+                      channel: str = "") -> str:
         """Who sent this message, for the agent: the Discord id and name Discord gave
         the bot, plus whatever the ON plugins' ``turn_context`` hooks know (an
         account link). Empty only when there is no user (a system turn).
@@ -2490,6 +2493,7 @@ class Dispatcher:
         if self.host is not None:
             extra = self.host.turn_context_for(guild, {
                 "user": user, "guild": str(guild or ""), "author_name": name,
+                "channel": str(channel or ""),
                 "role_names": [str(r) for r in (role_names or ())],
                 "question": clip(str(question or ""), 1500)})
         if user in self.owners:

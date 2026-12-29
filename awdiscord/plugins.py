@@ -1129,6 +1129,22 @@ class PluginHost:
     def turn_context_for(self, guild: str | None, caller: dict) -> str:
         """Each ON plugin's ``turn_context(caller)``, joined; a failing hook adds nothing."""
         parts = []
+        if guild:
+            try:
+                c2_cfg = self.store.get(str(guild), "_c2", "config")
+                if isinstance(c2_cfg, dict):
+                    prompt = str(c2_cfg.get("system_prompt") or "").strip()
+                    if prompt:
+                        parts.append(f"[Workspace Bot Instructions]\n{prompt[:2400]}")
+                    stage = str(c2_cfg.get("community_stage") or "").strip()
+                    mode = str(c2_cfg.get("persona_mode") or "").strip()
+                    if stage or mode:
+                        parts.append(
+                            f"[Workspace C2 Posture: mode={mode or 'default'}, "
+                            f"moderation_stage={stage or 'observe'}]"
+                        )
+            except Exception as exc:  # noqa: BLE001 - C2 read must never break a turn
+                log.warning("c2 turn_context read failed: %s", type(exc).__name__)
         for p in self.active(guild):
             fn = getattr(p, "turn_context", None)
             if fn is None:
@@ -1142,8 +1158,58 @@ class PluginHost:
                 parts.append(text)
         return "\n".join(parts)
 
-    def persona_for(self, guild: str | None) -> str:
-        """Persona fragments and skill names of the plugins on in this server."""
+    def persona_for(self, guild: str | None, question: str = "") -> str:
+        """Persona fragments and skill names of the plugins on in this server.
+
+        When ``AWDISCORD_LEAN_TOOLS=1``, keeps core + keyword-matched plugins capped
+        at 3,200 chars so local 35B prefill stays fast even with 30+ enabled packs.
+        """
+        import re as _re  # noqa: PLC0415
+
+        lean = (os.getenv("AWDISCORD_LEAN_TOOLS") or "").strip().lower() in (
+            "1", "true", "yes", "on",
+        )
+        if lean:
+            q_words = {
+                w for w in _re.findall(r"[a-z0-9]+", str(question or "").lower())
+                if len(w) >= 3
+            }
+            core = {"uprize", "firstparty", "ops", "web", "collective-work", "copilot"}
+            scored: list[tuple[int, int, str]] = []
+            for idx, p in enumerate(self.active(guild)):
+                chunks = []
+                if p.persona:
+                    chunks.append(p.persona.strip())
+                if p.skills:
+                    chunks.append(f"Skills from {p.name}: " + ", ".join(sorted(p.skills)))
+                if not chunks:
+                    continue
+                block = "\n".join(chunks)
+                pname = str(p.name or "").lower()
+                if pname in core:
+                    scored.append((100, idx, block))
+                    continue
+                if not q_words:
+                    continue
+                p_words = {
+                    w for w in _re.findall(r"[a-z0-9]+", (pname + " " + block).lower())
+                    if len(w) >= 3
+                }
+                hits = len(p_words & q_words)
+                if hits >= 2 or any(w in pname for w in q_words):
+                    bonus = 5 if any(w in pname for w in q_words) else 0
+                    scored.append((hits * 2 + bonus, idx, block))
+            scored.sort(key=lambda item: (-item[0], item[1]))
+            out: list[str] = []
+            used = 0
+            for _, _, blk in scored:
+                if used and used + len(blk) + 2 > 3200:
+                    continue
+                out.append(blk)
+                used += len(blk) + 2
+                if used >= 3200:
+                    break
+            return "\n\n".join(out)
         parts = []
         for p in self.active(guild):
             if p.persona:

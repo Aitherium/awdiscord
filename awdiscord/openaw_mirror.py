@@ -429,8 +429,115 @@ class OpenAWMirror:
         self._last_delivered_at: float = 0.0
         self._last_error: str = ""
 
+    def _overrides_path(self) -> Path | None:
+        state_dir = (os.getenv("AWDISCORD_STATE_DIR") or "").strip()
+        if not state_dir:
+            return None
+        return Path(state_dir) / "openaw_mirror_overrides.json"
+
+    def _apply_overrides(self, cfg: MirrorConfig) -> MirrorConfig:
+        ov_path = self._overrides_path()
+        if ov_path is None or not ov_path.is_file():
+            return cfg
+        try:
+            raw = json.loads(ov_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return cfg
+        if not isinstance(raw, dict):
+            return cfg
+        raw_guilds = raw.get("guilds")
+        if not isinstance(raw_guilds, dict) or not raw_guilds:
+            return cfg
+        merged = dict(cfg.guilds)
+        for gid_raw, entry in raw_guilds.items():
+            gid = _sid(gid_raw)
+            if not gid or not isinstance(entry, dict):
+                continue
+            if not bool(entry.get("enabled", True)):
+                merged.pop(gid, None)
+                continue
+            slug = str(entry.get("slug") or "").strip()
+            if not slug and gid in merged:
+                slug = merged[gid].slug
+            raw_chs = entry.get("channels")
+            channels = frozenset(
+                cid for cid in (_sid(c) for c in (raw_chs or ()))
+                if cid and cid != "*"
+            )
+            if not slug or not channels:
+                continue
+            prev = merged.get(gid)
+            merged[gid] = GuildMirrorRule(
+                guild_id=gid,
+                slug=slug,
+                channels=channels,
+                enabled=True,
+                include_threads=bool(entry.get(
+                    "include_threads", prev.include_threads if prev else True,
+                )),
+                include_bots=bool(entry.get(
+                    "include_bots", prev.include_bots if prev else False,
+                )),
+                max_per_minute=_parse_int(
+                    entry.get("max_per_minute"),
+                    prev.max_per_minute if prev else 0,
+                    minimum=0,
+                    maximum=6000,
+                ),
+            )
+        return MirrorConfig(
+            enabled=bool(merged),
+            endpoint=cfg.endpoint,
+            max_per_minute=cfg.max_per_minute,
+            dedup_ttl_s=cfg.dedup_ttl_s,
+            dedup_max_entries=cfg.dedup_max_entries,
+            guilds=merged,
+            source_path=cfg.source_path,
+        )
+
+    def set_guild_channels(
+        self,
+        guild_id: str,
+        slug: str,
+        channels: list[str],
+        *,
+        enabled: bool = True,
+        include_threads: bool = True,
+        include_bots: bool = False,
+    ) -> dict[str, Any]:
+        """Persist a live per-guild channel mirror override in state dir and invalidate cache."""
+        gid = _sid(guild_id)
+        if not gid:
+            raise ValueError("guild_id is required")
+        cleaned = sorted({cid for cid in (_sid(c) for c in (channels or [])) if cid and cid != "*"})
+        ov_path = self._overrides_path()
+        if ov_path is None:
+            raise RuntimeError("AWDISCORD_STATE_DIR is not configured")
+        data: dict[str, Any] = {"version": 1, "guilds": {}}
+        if ov_path.is_file():
+            try:
+                loaded = json.loads(ov_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("guilds"), dict):
+                    data = loaded
+            except (OSError, ValueError) as exc:
+                log.warning("openaw_mirror: existing overrides unreadable: %s", type(exc).__name__)
+        data.setdefault("guilds", {})[gid] = {
+            "slug": str(slug or "").strip(),
+            "enabled": bool(enabled),
+            "channels": cleaned,
+            "include_threads": bool(include_threads),
+            "include_bots": bool(include_bots),
+        }
+        ov_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = ov_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        tmp.replace(ov_path)
+        with self._lock:
+            self._cfg_cache = None
+        return self.stats()
+
     def config(self) -> MirrorConfig:
-        """Return active config, reloading automatically if the config file changed."""
+        """Return active config, reloading automatically if the config or override file changed."""
         if self._explicit_config is not None:
             return self._explicit_config
         raw_path = (
@@ -438,18 +545,31 @@ class OpenAWMirror:
             if self._config_path is not None
             else (os.getenv(CONFIG_ENV) or "").strip()
         )
-        if not raw_path or raw_path.lower() in ("0", "off", "none", "false"):
-            return MirrorConfig(enabled=False)
-        p = Path(raw_path)
-        try:
-            st = p.stat()
-            sig = (str(p), st.st_mtime_ns, st.st_size)
-        except OSError:
-            return MirrorConfig(enabled=False, source_path=str(p))
+        disabled_cfg = raw_path.lower() in ("0", "off", "none", "false")
+        p = Path(raw_path) if (raw_path and not disabled_cfg) else None
+        ov_path = self._overrides_path()
+        base_sig: tuple[str, int, int] = ("", 0, 0)
+        if p is not None:
+            try:
+                st = p.stat()
+                base_sig = (str(p), st.st_mtime_ns, st.st_size)
+            except OSError:
+                base_sig = (str(p), -1, -1)
+        ov_sig: tuple[int, int] = (0, 0)
+        if ov_path is not None:
+            try:
+                ost = ov_path.stat()
+                ov_sig = (ost.st_mtime_ns, ost.st_size)
+            except OSError:
+                ov_sig = (0, 0)
+        sig_key = f"{base_sig[0]}|{ov_sig[0]}|{ov_sig[1]}"
+        sig = (sig_key, base_sig[1], base_sig[2])
         with self._lock:
             if self._cfg_cache is not None and self._cfg_cache[:3] == sig:
                 return self._cfg_cache[3]
-        loaded = load_config(p)
+        has_base = p is not None and base_sig[1] >= 0
+        loaded = load_config(p) if has_base else MirrorConfig(enabled=False)
+        loaded = self._apply_overrides(loaded)
         with self._lock:
             self._cfg_cache = (sig[0], sig[1], sig[2], loaded)
         return loaded
@@ -776,6 +896,25 @@ def dispatch_sync(kind: str, obj: Any) -> dict[str, Any]:
 
 def stats() -> dict[str, Any]:
     return get_mirror().stats()
+
+
+def set_guild_channels(
+    guild_id: str,
+    slug: str,
+    channels: list[str],
+    *,
+    enabled: bool = True,
+    include_threads: bool = True,
+    include_bots: bool = False,
+) -> dict[str, Any]:
+    return get_mirror().set_guild_channels(
+        guild_id,
+        slug,
+        channels,
+        enabled=enabled,
+        include_threads=include_threads,
+        include_bots=include_bots,
+    )
 
 
 DEFAULT_OPENAW_INBOUND_URL = "https://www.openaw.org/api/bridge/discord/inbound"
