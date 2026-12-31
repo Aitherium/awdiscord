@@ -9,14 +9,13 @@ import threading
 from pathlib import Path
 
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
-
 from awdiscord import access, cli, packs, registry
 from awdiscord.agent import EchoAgent
 from awdiscord.dispatch import Dispatcher
 from awdiscord.plugins import MANAGE_GUILD, PluginError, build_host
 from awdiscord.store import GuildStore
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 VEIL_REGISTRY = REPO_ROOT / "AitherOS" / "apps" / "AitherVeil" / "public" / "api" / "packs" / "registry.json"

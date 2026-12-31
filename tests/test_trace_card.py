@@ -3,8 +3,6 @@ from __future__ import annotations
 
 import json
 
-import pytest
-
 from awdiscord.agent import OpenAICompatAgent
 from awdiscord.plugins import Tool
 from awdiscord.trace_card import (

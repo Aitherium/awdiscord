@@ -32,10 +32,25 @@ class RateLimiter:
                  clock=time.monotonic):
         """Each limit is (burst, window_seconds): `burst` requests, refilled
         evenly over `window_seconds`."""
-        self._limits = {"user": per_user, "guild": per_guild, "global": global_}
+        limits = {"user": per_user, "guild": per_guild, "global": global_}
+        for scope, (burst, window) in limits.items():
+            if burst <= 0 or window <= 0:
+                raise ValueError(f"{scope} rate limit requires positive burst and window")
+        self._limits = limits
         self._buckets: dict[tuple[str, str], _Bucket] = {}
         self._clock = clock
         self._lock = threading.Lock()
+
+    def _prune(self, now: float) -> None:
+        stale = []
+        for (scope, key), b in self._buckets.items():
+            if scope == "global":
+                continue
+            burst, window = self._limits[scope]
+            if b.tokens + (now - b.stamp) * (burst / window) >= float(burst):
+                stale.append((scope, key))
+        for k in stale:
+            self._buckets.pop(k, None)
 
     def _peek(self, scope: str, key: str, now: float) -> tuple[_Bucket, float]:
         burst, window = self._limits[scope]
@@ -53,6 +68,8 @@ class RateLimiter:
         """Take one token from every bucket, or none of them."""
         with self._lock:
             now = self._clock()
+            if len(self._buckets) > 4096:
+                self._prune(now)
             keys = [("user", str(user_id)), ("global", "*")]
             if guild_id:
                 keys.insert(1, ("guild", str(guild_id)))

@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
 from awdiscord import solve
 from awdiscord.agent import OpenAICompatAgent
 from awdiscord.brain import Brain
@@ -161,6 +162,8 @@ def test_command_brief_fences_context_as_data():
 def test_persona_solve_yaml_includes_aither_profile():
     cfg_path = Path(__file__).resolve().parents[3] / "config" / "persona_solve.yaml"
     rules_path = cfg_path.with_name("card_autodispatch.yaml")
+    if not cfg_path.is_file() or not rules_path.is_file():
+        pytest.skip("monorepo config/persona_solve.yaml not present in standalone checkout")
     cfg = solve.SolveConfig.load(str(cfg_path), str(rules_path))
     prof = cfg.profile("aither")
     assert prof is not None

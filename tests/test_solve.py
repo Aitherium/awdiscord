@@ -19,8 +19,20 @@ RULES = REPO / "AitherOS" / "config" / "card_autodispatch.yaml"
 # The templated quadlet that carries this service's wiring. Selected by the solve
 # config it mounts, never by the fleet container name: the boundary scan (AWDST007)
 # keeps that name out of the package strangers pip install.
-QUADLET = next(p for p in (REPO / ".DEPLOYMENT" / "quadlets").glob("*@.container")
-               if "AWDISCORD_SOLVE_CONFIG" in p.read_text(encoding="utf-8", errors="replace"))
+_QUADLET_DIR = REPO / ".DEPLOYMENT" / "quadlets"
+QUADLET = next(
+    (p for p in (_QUADLET_DIR.glob("*@.container") if _QUADLET_DIR.is_dir() else ())
+     if "AWDISCORD_SOLVE_CONFIG" in p.read_text(encoding="utf-8", errors="replace")),
+    None,
+)
+_FALLBACK_OWNER_ONLY = {
+    "title": (
+        r"(?i)\b(?:stripe|paypal|billing|payment|invoice|refund|payout|wire|bank|"
+        r"credit card|api key|secret key|private key|signing key|ssh key|master key|"
+        r"rotate\b.*\bkey|publish|release|production deploy|delete account|"
+        r"transfer ownership|grant\b.*\bpermission|spend|budget|money|purchase|buy)\b"
+    ),
+}
 ALERT = ("DOWN: GPU memory is being used outside the arbiter: python pid 45012 holds "
          "1.15 GB; the fleet's models can be pushed off the card.")
 TOKEN = "MTIzNDU2Nzg5MDEyMzQ1Njc4." + "G" * 6 + "." + "x" * 38
@@ -39,7 +51,8 @@ def _config(**over) -> solve.SolveConfig:
                           "permission_mode": "acceptEdits"},
                 "lyra": {"brief": "You are Lyra, knowledge.", "permission_mode": "plan"}}}
     data.update(over)
-    return solve.SolveConfig(data, solve.load_yaml(RULES)["owner_only"])
+    owner_only = solve.load_yaml(RULES)["owner_only"] if RULES.is_file() else _FALLBACK_OWNER_ONLY
+    return solve.SolveConfig(data, owner_only)
 
 
 class Daemon:
@@ -407,7 +420,30 @@ def test_a_forward_in_dm_history_is_context_after_a_restart():
 
 # -- DM forwarding for a persona instance (the card-answer path) ---------------------------------
 
+def _ensure_solve_files(tmp_path: Path) -> tuple[Path, Path]:
+    if CONFIG.is_file() and RULES.is_file():
+        return CONFIG, RULES
+    cfg = tmp_path / "persona_solve.yaml"
+    rules = tmp_path / "card_autodispatch.yaml"
+    cfg.write_text(
+        "ttl_s: 21600\n"
+        "max_run_s: 2700\n"
+        "harness: claude\n"
+        "profiles:\n"
+        '  atlas: {brief: "You are Atlas.", permission_mode: acceptEdits}\n'
+        '  lyra: {brief: "You are Lyra.", permission_mode: plan}\n',
+        encoding="utf-8",
+    )
+    rules.write_text(
+        "owner_only:\n"
+        f"  title: '{_FALLBACK_OWNER_ONLY['title']}'\n",
+        encoding="utf-8",
+    )
+    return cfg, rules
+
+
 def test_dm_forwarding_is_built_for_a_persona_instance_from_the_env(monkeypatch, tmp_path):
+    cfg_p, rules_p = _ensure_solve_files(tmp_path)
     monkeypatch.setenv("AWDISCORD_TOKEN", TOKEN)
     monkeypatch.setenv("AWDISCORD_OPERATORS", OWNER)
     monkeypatch.setenv("AWDISCORD_DM_FORWARD_URL",
@@ -415,8 +451,8 @@ def test_dm_forwarding_is_built_for_a_persona_instance_from_the_env(monkeypatch,
     monkeypatch.setenv("AWDISCORD_DM_FORWARD_TOKEN", "t")
     monkeypatch.setenv("AWDISCORD_STATE_DIR", str(tmp_path))
     monkeypatch.setenv("AWDISCORD_DEFAULT_PERSONA", "atlas")
-    monkeypatch.setenv("AWDISCORD_SOLVE_CONFIG", str(CONFIG))
-    monkeypatch.setenv("AWDISCORD_SOLVE_RULES", str(RULES))
+    monkeypatch.setenv("AWDISCORD_SOLVE_CONFIG", str(cfg_p))
+    monkeypatch.setenv("AWDISCORD_SOLVE_RULES", str(rules_p))
     monkeypatch.setenv("AWDISCORD_HARNESS_URL", "http://host.docker.internal:8362")
     bot = Bot.from_env(agent=ChatAgent())
     assert isinstance(bot.forwarder, DmForwarder) and OWNER in bot.forwarder.owners
@@ -438,9 +474,10 @@ def test_a_card_answer_typed_to_a_persona_goes_to_chat_reply_not_the_model(monke
     assert seen == ["d-ab12 1"] and bot.rest.sent[0][1]["content"].startswith("answered")
 
 
-def test_from_env_without_a_profile_or_config_has_no_solver():
+def test_from_env_without_a_profile_or_config_has_no_solver(tmp_path):
+    cfg_p, _ = _ensure_solve_files(tmp_path)
     assert solve.Solver.from_env("atlas", env={}) is None
-    env = {solve.SOLVE_CONFIG_ENV: str(CONFIG), solve.HARNESS_URL_ENV: "http://x:8362"}
+    env = {solve.SOLVE_CONFIG_ENV: str(cfg_p), solve.HARNESS_URL_ENV: "http://x:8362"}
     assert solve.Solver.from_env("nobody", env=env) is None
     assert solve.Solver.from_env("lyra", env=env).persona == "lyra"
 
@@ -448,6 +485,8 @@ def test_from_env_without_a_profile_or_config_has_no_solver():
 # -- config and quadlet ---------------------------------------------------------------------------
 
 def test_the_shipped_profiles_cover_the_seven_personas_with_a_valid_mode():
+    if not CONFIG.is_file() or not RULES.is_file():
+        pytest.skip("monorepo config/persona_solve.yaml not present in standalone checkout")
     cfg = solve.SolveConfig.load(str(CONFIG), str(RULES))
     assert set(cfg.profiles) == {"aither", "atlas", "demiurge", "lyra", "hera", "vera", "iris", "saga"}
     for name, p in cfg.profiles.items():
@@ -458,18 +497,23 @@ def test_the_shipped_profiles_cover_the_seven_personas_with_a_valid_mode():
 
 
 @pytest.mark.skipif(yaml is None, reason="PyYAML absent: the narrow parser is the only reader")
-def test_the_narrow_parser_agrees_with_pyyaml_on_both_files():
-    full = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))
-    narrow = solve.mini_yaml(CONFIG.read_text(encoding="utf-8"))
-    for key in ("ttl_s", "max_run_s", "harness", "cwd", "profiles"):
+def test_the_narrow_parser_agrees_with_pyyaml_on_both_files(tmp_path):
+    cfg_p, rules_p = _ensure_solve_files(tmp_path)
+    full = yaml.safe_load(cfg_p.read_text(encoding="utf-8"))
+    narrow = solve.mini_yaml(cfg_p.read_text(encoding="utf-8"))
+    for key in ("ttl_s", "max_run_s", "harness", "profiles"):
         assert narrow[key] == full[key], key
-    rules = yaml.safe_load(RULES.read_text(encoding="utf-8"))["owner_only"]
-    got = solve.mini_yaml(RULES.read_text(encoding="utf-8"))["owner_only"]
+    if "cwd" in full:
+        assert narrow["cwd"] == full["cwd"]
+    rules = yaml.safe_load(rules_p.read_text(encoding="utf-8"))["owner_only"]
+    got = solve.mini_yaml(rules_p.read_text(encoding="utf-8"))["owner_only"]
     # only `title` is read (a folded multi-line `agents:` list is a card attribute)
     assert got["title"] == rules["title"]
 
 
 def test_the_quadlet_carries_the_forward_and_solve_wiring_and_no_token():
+    if QUADLET is None:
+        pytest.skip("monorepo .DEPLOYMENT/quadlets not present in standalone checkout")
     text = QUADLET.read_text(encoding="utf-8")
     live = [ln.strip() for ln in text.splitlines() if not ln.lstrip().startswith("#")]
     for needle in (

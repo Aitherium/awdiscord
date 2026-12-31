@@ -86,9 +86,12 @@ class ApprovalDesk:
             raise ValueError(f"a decision needs 2 to {MAX_OPTIONS} options")
         if len({x.lower() for x in labels}) != len(labels):
             raise ValueError("decision options must be distinct")
+        cb = (callback_url or "").strip()
+        if cb and not cb.startswith(("http://", "https://")):
+            raise ValueError("callback_url must use http:// or https://")
         record = {
             "id": aid, "title": title[:250], "body": body[:3500],
-            "requested_by": requested_by, "callback_url": callback_url or "",
+            "requested_by": requested_by, "callback_url": cb,
             "meta": meta or {}, "status": "pending", "raised_at": time.time(),
             "options": labels, "deciders": [str(d) for d in (deciders or []) if str(d)],
             "facts": {str(k)[:256]: str(v)[:1024] for k, v in (facts or {}).items()},
@@ -196,7 +199,7 @@ class ApprovalDesk:
                     raise ApprovalError("that is not one of this card's options")
             elif verb not in VERBS:
                 raise ApprovalError("not an approval button")
-            marker = self.root / f"{aid}.decided"
+            marker = self._path(aid).with_suffix(".decided")
             try:
                 fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
             except FileExistsError:
@@ -246,12 +249,15 @@ class ApprovalDesk:
         os.replace(tmp, path)
 
     def _deliver(self, record: dict, decision: Decision) -> str:
+        cb = str(record.get("callback_url") or "").strip()
+        if not cb.startswith(("http://", "https://")):
+            return "failed: callback_url must use http:// or https://"
         fields = {k: v for k, v in asdict(decision).items()
                   if k not in ("already", "callback") and (k != "choice" or v)}
         body = json.dumps(fields | {"meta": record.get("meta", {})})
         sig = hmac.new(self._secret, body.encode(), hashlib.sha256).hexdigest()
         req = urllib.request.Request(
-            record["callback_url"], data=body.encode(), method="POST",
+            cb, data=body.encode(), method="POST",
             headers={"Content-Type": "application/json", "X-Awdiscord-Signature": sig})
         try:
             with urllib.request.urlopen(req, timeout=self._timeout) as resp:

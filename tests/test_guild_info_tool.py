@@ -4,9 +4,8 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
-
-from awdiscord.builtin import BUILTIN_MODULES, guild_info as gi_mod
+from awdiscord.builtin import BUILTIN_MODULES
+from awdiscord.builtin import guild_info as gi_mod
 from awdiscord.dispatch import Dispatcher
 from awdiscord.plugins import PluginHost
 from awdiscord.rest import RestError

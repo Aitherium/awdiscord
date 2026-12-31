@@ -197,6 +197,7 @@ def test_interactive_priority_headers_reasoning_budget_and_lean_tools(monkeypatc
     """Local/fleet agent sends awzeal Rank 0/1 interactive headers, top-level priority,
     reasoning_budget cap, and trims 69-tool bloat when AWDISCORD_LEAN_TOOLS=1."""
     import types
+
     from awdiscord.agent import OpenAICompatAgent, select_turn_tools
 
     monkeypatch.setenv("AWDISCORD_REASONING_BUDGET", "128")
@@ -220,7 +221,9 @@ def test_interactive_priority_headers_reasoning_budget_and_lean_tools(monkeypatc
     assert payload0["chat_template_kwargs"] == {"enable_thinking": False}
 
     # Lean tool selection keeps core lookup tools + prompt-matched tools, drops unrelated clutter.
-    mk = lambda n, d="": types.SimpleNamespace(name=n, description=d, schema=lambda: {"name": n})
+    def mk(n, d=""):
+        return types.SimpleNamespace(name=n, description=d, schema=lambda: {"name": n})
+
     catalogue = [mk("web_search"), mk("ask_fleet")] + [
         mk(f"unrelated_tool_{i}", "does something unrelated") for i in range(20)
     ] + [mk("dj_play_track", "play music on the dj booth")]
@@ -288,6 +291,7 @@ def test_own_thread_engages_owning_specialist_without_hijacking_aither():
     """Specialist bots engage unmentioned follow-ups in threads they own, and do not
     trigger on 'hey aither' meant for the main bot."""
     import types
+
     from awdiscord.gateway import _is_own_thread, should_engage_unmentioned
 
     atlas = types.SimpleNamespace(id=1566440848521035867, name="Atlas")

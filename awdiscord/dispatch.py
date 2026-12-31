@@ -46,7 +46,6 @@ from awdiscord.selfhost import PREFIX as SELFHOST_PREFIX
 from awdiscord.selfhost import SelfHostWizard
 from awdiscord.served import SETUP_SHORT, SETUP_TEXT, SETUP_URL, ServedGuilds
 from awdiscord.traffic import (
-    AWDISCORD_TRAFFIC_GATE_MARKER,
     TrafficGate,
     format_status_lines,
     set_default_traffic_gate,

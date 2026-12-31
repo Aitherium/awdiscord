@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import pytest
-
 from awdiscord.harness_bridge import (
     HarnessAwareAgent,
     HarnessBridge,
@@ -12,7 +11,6 @@ from awdiscord.harness_bridge import (
     classify_turn,
     extract_last_reply,
 )
-
 
 # -- Fake helpers ------------------------------------------------------------
 
@@ -497,6 +495,7 @@ def test_fusion_client_enforces_sovereign_zero_dollar_policy():
 
 def test_copilot_fusion_and_hermes_delegate_tools():
     import json
+
     from awdiscord.harness_bridge import FusionClient, bridge_tools
 
     def fake_fusion_http(method, url, body=None, timeout=None):
@@ -534,7 +533,7 @@ def test_copilot_fusion_and_hermes_delegate_tools():
 
 
 def test_stream_tools_and_dispatcher_wire_copilot_fusion_and_hermes_delegate(monkeypatch):
-    from awdiscord.agent import EchoAgent, STREAM_TOOLS
+    from awdiscord.agent import STREAM_TOOLS, EchoAgent
     from awdiscord.dispatch import Dispatcher
 
     assert "copilot_fusion" in STREAM_TOOLS

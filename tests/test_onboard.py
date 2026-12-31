@@ -172,6 +172,9 @@ def test_genesis_refusal_hands_out_no_url(host, monkeypatch):
 
 def test_token_wording_matches_the_ledger_side():
     """MUTATION: let the bot's token wording drift from lib/economy/OnboardGrant."""
-    src = (PKG.parents[1] / "lib" / "economy" / "OnboardGrant.py").read_text(encoding="utf-8")
+    ledger = PKG.parents[1] / "lib" / "economy" / "OnboardGrant.py"
+    if not ledger.is_file():
+        pytest.skip("monorepo lib/economy/OnboardGrant.py not present in standalone checkout")
+    src = ledger.read_text(encoding="utf-8")
     first, second = onboard.TOKEN_WORDING.split(". ", 1)
     assert f'"{first}. "' in src and f'"{second}"' in src

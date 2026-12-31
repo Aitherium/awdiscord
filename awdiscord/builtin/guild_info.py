@@ -289,7 +289,6 @@ def guild_info(
             other_channels.append(ch)
 
     visible_non_cat = text_channels + voice_channels + other_channels
-    visible_non_cat_ids = {str(ch.get("id") or "") for ch in visible_non_cat}
     visible_parent_ids = {
         str(ch.get("parent_id") or "")
         for ch in visible_non_cat

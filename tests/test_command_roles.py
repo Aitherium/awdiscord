@@ -1,6 +1,7 @@
 """Tests for per-guild, per-bot role-based command scoping (awdiscord.command_roles)."""
 from __future__ import annotations
 
+import pytest
 from awdiscord import command_roles
 from awdiscord.dispatch import COMMAND, COMMAND_ROLE_CMD, MANAGE_GUILD, Dispatcher
 from awdiscord.store import GuildStore
@@ -127,6 +128,8 @@ def test_admin_and_operator_always_bypass_and_manage_live_overrides(tmp_path):
 def test_yaml_policy_file_loads_cleanly():
     from pathlib import Path
     cfg = Path(__file__).resolve().parents[3] / "config" / "discord_command_roles.yaml"
+    if not cfg.is_file():
+        pytest.skip("monorepo config/discord_command_roles.yaml not present in standalone checkout")
     pol = command_roles.load_static_policy(cfg)
     assert pol.get("version") == 1
     assert "demiurge" in pol["guilds"]["default"]
@@ -140,11 +143,23 @@ def test_yaml_policy_file_loads_cleanly():
     ) == ""
 
 
-def test_stdlib_yaml_fallback_without_pyyaml(monkeypatch):
+def test_stdlib_yaml_fallback_without_pyyaml(monkeypatch, tmp_path):
     import sys
     from pathlib import Path
 
     cfg = Path(__file__).resolve().parents[3] / "config" / "discord_command_roles.yaml"
+    if not cfg.is_file():
+        cfg = tmp_path / "discord_command_roles.yaml"
+        cfg.write_text(
+            'version: 1\n'
+            'guilds:\n'
+            '  default:\n'
+            '    aither:\n'
+            '      ask: ["@everyone"]\n'
+            '    demiurge:\n'
+            '      "*": ["Contributor", "Maintainer"]\n',
+            encoding="utf-8",
+        )
     with_yaml = command_roles.load_static_policy(cfg)
     monkeypatch.setitem(sys.modules, "yaml", None)
     without_yaml = command_roles.load_static_policy(cfg)

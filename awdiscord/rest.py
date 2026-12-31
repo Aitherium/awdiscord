@@ -41,15 +41,29 @@ class Rest:
                     raw = resp.read().decode("utf-8")
                     if not (200 <= status < 300):
                         raise RestError(status, raw[:300])
-                    return json.loads(raw) if raw else None
-            except urllib.error.HTTPError as exc:
-                text = exc.read().decode("utf-8", "replace")[:300]
-                if exc.code == 429 and attempt < 2:
+                    if not raw:
+                        return None
                     try:
-                        wait = float(json.loads(text).get("retry_after", 1.0))
-                    except (ValueError, AttributeError):
-                        wait = 1.0
-                    time.sleep(min(wait, 10.0))
+                        return json.loads(raw)
+                    except ValueError as exc:
+                        raise RestError(status, f"invalid JSON from Discord: {raw[:200]}") from exc
+            except urllib.error.HTTPError as exc:
+                raw_err = exc.read().decode("utf-8", "replace")
+                text = raw_err[:300]
+                if exc.code == 429 and attempt < 2:
+                    wait = 1.0
+                    try:
+                        parsed_err = json.loads(raw_err)
+                        if isinstance(parsed_err, dict) and parsed_err.get("retry_after") is not None:
+                            wait = float(parsed_err["retry_after"])
+                    except (ValueError, TypeError, AttributeError):
+                        hdr_ra = exc.headers.get("Retry-After") if exc.headers else None
+                        if hdr_ra is not None:
+                            try:
+                                wait = float(hdr_ra)
+                            except ValueError:
+                                wait = 1.0
+                    time.sleep(max(0.0, min(wait, 10.0)))
                     continue
                 raise RestError(exc.code, text) from exc
         raise RestError(429, "rate limited")
@@ -138,6 +152,7 @@ class Rest:
         """
         boundary = "awdiscord" + uuid.uuid4().hex
         safe = "".join(c for c in str(filename or "") if c.isalnum() or c in "._-")
+        safe_ctype = str(content_type or "application/octet-stream").replace("\r", " ").replace("\n", " ")
         payload = json.dumps({"content": (content or "")[:2000],
                               "allowed_mentions": {"parse": []}})
         body = b"".join([
@@ -145,7 +160,7 @@ class Rest:
             f"Content-Type: application/json\r\n\r\n{payload}\r\n".encode(),
             f"--{boundary}\r\nContent-Disposition: form-data; name=\"files[0]\"; "
             f"filename=\"{safe[:80] or 'file.bin'}\"\r\n"
-            f"Content-Type: {content_type or 'application/octet-stream'}\r\n\r\n".encode(),
+            f"Content-Type: {safe_ctype}\r\n\r\n".encode(),
             data, f"\r\n--{boundary}--\r\n".encode()])
         req = urllib.request.Request(
             API + f"/channels/{channel_id}/messages", data=body, method="POST",
@@ -157,6 +172,8 @@ class Rest:
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             raise RestError(exc.code, exc.read().decode("utf-8", "replace")[:300]) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RestError(0, str(getattr(exc, "reason", exc))[:300]) from exc
 
     def request_files(self, method: str, path: str, payload: dict,
                       files: list[tuple[str, bytes, str]]) -> dict:
@@ -171,9 +188,10 @@ class Rest:
                  f"Content-Type: application/json\r\n\r\n{json.dumps(payload)}\r\n".encode()]
         for i, (filename, data, ctype) in enumerate(files):
             safe = "".join(c for c in str(filename or "") if c.isalnum() or c in "._-")
+            safe_ctype = str(ctype or "application/octet-stream").replace("\r", " ").replace("\n", " ")
             parts += [f"--{boundary}\r\nContent-Disposition: form-data; name=\"files[{i}]\"; "
                       f"filename=\"{safe[:80] or 'file.bin'}\"\r\n"
-                      f"Content-Type: {ctype or 'application/octet-stream'}\r\n\r\n".encode(),
+                      f"Content-Type: {safe_ctype}\r\n\r\n".encode(),
                       data, b"\r\n"]
         parts.append(f"--{boundary}--\r\n".encode())
         req = urllib.request.Request(
@@ -186,6 +204,8 @@ class Rest:
                 return json.loads(raw) if raw else {}
         except urllib.error.HTTPError as exc:
             raise RestError(exc.code, exc.read().decode("utf-8", "replace")[:300]) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RestError(0, str(getattr(exc, "reason", exc))[:300]) from exc
 
     def followup(self, app_id: str, token: str, payload: dict):
         """One more message on an interaction (the 2nd+ part of a long answer)."""

@@ -527,8 +527,9 @@ class GenesisInferenceClient:
         raw = str(base_url or "").strip().rstrip("/")
         if not raw:
             raise HostedLookupError("no Genesis URL is configured")
-        if not urlsplit(raw).hostname:
-            raise HostedLookupError("the Genesis URL has no host")
+        parsed = urlsplit(raw)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise HostedLookupError("the Genesis URL must be http(s) with a host")
         # ``AWDISCORD_OWNER_AGENT_URL`` is an OpenAI-compatible base ending in
         # /v1; the binding route lives at the application root.
         if raw.endswith("/v1"):

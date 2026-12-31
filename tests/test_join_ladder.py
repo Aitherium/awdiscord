@@ -389,8 +389,9 @@ def test_council_quorum_and_tenure(monkeypatch):
     r["at"] -= 200 * DAY
     store.set("member:7", r)
     assert join.promote(host, G, "7") == []                # R1 months + R2 mentees missing
-    from awdiscord import heralds
     import time as _t
+
+    from awdiscord import heralds
     r = store.get("member:7")
     r["active_months"] = heralds._months_back(int(_t.time()), 6)
     store.set("member:7", r)

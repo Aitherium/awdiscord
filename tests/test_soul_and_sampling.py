@@ -7,7 +7,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-
 from awdiscord.agent import (
     DEFAULT_MAX_TOKENS,
     GROUND_RULES,
@@ -27,6 +26,8 @@ SOUL_FILES = [
 
 @pytest.mark.parametrize("soul_path", SOUL_FILES, ids=["config/souls/aither.md", "packs/aither/SOUL.md"])
 def test_soul_files_define_realist_zero_sycophancy_and_discord_identity(soul_path: Path):
+    if not soul_path.is_file():
+        pytest.skip(f"monorepo soul file {soul_path.name} not present in standalone checkout")
     raw = soul_path.read_text(encoding="utf-8")
     text = " ".join(raw.split())
     assert "## Realist / Zero-Sycophancy + Discord Self-Identity" in raw
@@ -41,6 +42,8 @@ def test_soul_files_define_realist_zero_sycophancy_and_discord_identity(soul_pat
 
 
 def test_pack_soul_preserves_frontmatter():
+    if not SOUL_FILES[1].is_file():
+        pytest.skip("monorepo packs/aither/SOUL.md not present in standalone checkout")
     text = SOUL_FILES[1].read_text(encoding="utf-8")
     assert text.startswith("---\n")
     assert "persona_id: aither" in text

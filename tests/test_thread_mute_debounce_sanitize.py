@@ -4,8 +4,6 @@ from __future__ import annotations
 import asyncio
 from types import SimpleNamespace
 
-import pytest
-
 from awdiscord.agent import _has_repetition_loop, clean_answer
 from awdiscord.gateway import (
     Bot,

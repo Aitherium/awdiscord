@@ -982,6 +982,8 @@ class Bot:
         """
         if not guild_id or not getattr(self, "host", None) or not getattr(self, "app_id", None):
             return 0
+        if not hasattr(self.host, "command_defs"):
+            return 0
         exclude = set(getattr(self, "_global_command_names", ()) or ())
         raw = self.host.command_defs(guild=str(guild_id), grouped=True, exclude_names=exclude)
         gcmds = with_private_option(raw)

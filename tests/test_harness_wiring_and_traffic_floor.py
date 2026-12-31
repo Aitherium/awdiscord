@@ -5,7 +5,6 @@ import types
 from pathlib import Path
 
 import pytest
-
 from awdiscord.cli import _wrap_harness_agent, cmd_run
 from awdiscord.harness_bridge import (
     HarnessAwareAgent,
